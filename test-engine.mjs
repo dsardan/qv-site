@@ -46,7 +46,7 @@ const env = { QV_ENGINE: stubNS(QVEngine), QV_USERS: stubNS(QVUsers) }; const to
 let res = await handleEngine(new Request("https://engine.x/engine/state"), env, new URL("https://engine.x/engine/state")); T("no token → 401", res.status === 401);
 res = await handleEngine(new Request("https://engine.x/engine/sync", { method: "POST", headers: { "x-qv-token": tok }, body: JSON.stringify({ positions: [{ tk: "NVDA", side: 1, qty: 2, entry: 180, stop: 176 }] }) }), env, new URL("https://engine.x/engine/sync"));
 const js = await res.json(); T("sync with token → stored, CORS", res.status === 200 && js.positions.length === 1 && res.headers.get("access-control-allow-origin") === "*");
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.1");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.2");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -76,4 +76,19 @@ pl2 = JSON.parse(E7.m("plan")); pl2.goal = 1; E7.m("plan", JSON.stringify(pl2));
 const ids = E7.allPos().filter(p => p.src === "server").map(p => p.id);
 S7 = await E7.sync({ positions: [], imported: [ids[0]], drop: [ids[1]], plan: pl2 }, now7 + 120000);
 T("sync: imported / dropped server opens removed, the rest kept for the phone", !S7.positions.some(p => p.id === ids[0] || p.id === ids[1]) && S7.positions.length === ids.length - 2);
+// 8) 1.2 live stream: every best-price change checks the stops at once (long → bid, short → ask); stocks batched; crypto not polled while the stream lives
+const E8 = new QVEngine(ctxOf(), {}); const t8 = 1796300000000;
+await E8.sync({ positions: [{ id: "b", book: "strict", tk: "BTC-USD", side: 1, qty: 0.01, entry: 100000, stop: 98000 }, { id: "s", book: "open", tk: "SOL-USD", side: -1, qty: 6, entry: 150, sp: 2, stop: 153 }, { id: "a", book: "strict", tk: "AAPL", side: 1, qty: 3, entry: 200, stop: 196 }] }, t8);
+let openedUrl = ""; class FakeWS extends EventTarget { accept() {} close() {} send() {} }; const fws = new FakeWS();
+let st8 = await E8.ensureStream(t8, async (u) => { openedUrl = u; return fws; });
+T("stream opened for the crypto positions only: " + openedUrl.split("streams=")[1], st8 === "opened" && /btcusdt@bookTicker/.test(openedUrl) && /solusdt@bookTicker/.test(openedUrl) && !/aapl/i.test(openedUrl));
+const msg = (s, b, a) => fws.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify({ stream: s.toLowerCase() + "@bookTicker", data: { s, b: String(b), a: String(a) } }) }));
+msg("BTCUSDT", 99000, 99001); let s8 = E8.state(); T("BTC bid 99 000 above the stop → still open", s8.positions.some(p => p.id === "b"));
+msg("BTCUSDT", 97990, 98010); s8 = E8.state(); T("BTC bid 97 990 ≤ stop 98 000 → closed on that message, at the stop (long uses the bid)", !s8.positions.some(p => p.id === "b") && s8.closes.some(c => c.id === "b" && c.px === 98000 && c.why === "stop"));
+msg("SOLUSDT", 152.9, 153.05); s8 = E8.state(); T("SOL short: ask 153.05 ≥ stop 153 → closed (short uses the ask)", s8.closes.some(c => c.id === "s" && c.why === "stop"));
+T("stream counters in the state", s8.stream.msgs === 3 && s8.stream.closes === 2);
+let polled = []; const f8 = async (u) => { polled.push(String(u)); if (String(u).includes("spark")) return new Response(JSON.stringify({ spark: { result: [{ symbol: "AAPL", response: [{ meta: { regularMarketPrice: 195, regularMarketTime: (t8 + 4000) / 1000 } }] }] } })); return new Response("{}", { status: 404 }); };
+await E8.sync({ positions: [{ id: "a", book: "strict", tk: "AAPL", side: 1, qty: 3, entry: 200, stop: 196 }, { id: "e", book: "strict", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, stop: 2950 }] }, t8 + 1000);
+E8.wsLast = t8 + 4000; r = await E8.tick(t8 + 5000, f8);
+T("poll: AAPL from one batched Yahoo call, closed at 196; ETH not polled while the stream lives", polled.length === 1 && polled[0].includes("spark") && r.n === 1 && !polled.some(u => u.includes("binance")));
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);

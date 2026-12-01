@@ -5,8 +5,12 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.1";
-const MAX_USERS = 5, TICK_MS = 30000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
+export const ENGINE_VERSION = "1.2";
+// 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
+// Binance stream (bookTicker over WebSocket, long → bid, short → ask): reaction ≈ network time Binance → Cloudflare (sub-second);
+// stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
+// reconnects the stream, polls stocks, REST fallback for crypto when the stream is down; entries toward the goal every 30 s.
+const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
 // opens positions toward the owner's window goal from the last candidate lists the phone sent (his scanners: grade A first, then B;
@@ -51,7 +55,11 @@ export async function prices(tks, fetcher, now) {
       const r = await fetcher("https://data-api.binance.vision/api/v3/ticker/price?symbols=" + encodeURIComponent(JSON.stringify(syms)));
       if (r.ok) { const a = await r.json(); (a || []).forEach(x => { const t = String(x.symbol).replace(/USDT$/, "-USD"); const v = +x.price; if (v > 0) out[t] = { px: v, ts: now }; }); } } catch (e) {}
   }
-  await Promise.all(stocks.map(async t => {
+  let left = stocks;
+  if (stocks.length) { try { const r = await fetcher("https://query1.finance.yahoo.com/v7/finance/spark?symbols=" + encodeURIComponent(stocks.join(",")) + "&range=1d&interval=1m");
+      if (r.ok) { const j = await r.json(); ((j && j.spark && j.spark.result) || []).forEach(x => { const m = x && x.response && x.response[0] && x.response[0].meta; const v = m && +m.regularMarketPrice, at = m && +m.regularMarketTime * 1000;
+        if (x && x.symbol && v > 0 && at > 0) out[String(x.symbol).toUpperCase()] = { px: v, ts: at }; }); left = stocks.filter(t => !out[t]); } } catch (e) {} }
+  await Promise.all(left.slice(0, 12).map(async t => {
     try { const r = await fetcher("https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(t) + "?range=1d&interval=1m");
       if (!r.ok) return; const j = await r.json(), m = j && j.chart && j.chart.result && j.chart.result[0] && j.chart.result[0].meta;
       const v = m && +m.regularMarketPrice, at = m && +m.regularMarketTime * 1000;
@@ -107,7 +115,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
       this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); keep.add(p.id); });
     Object.keys(old).forEach(id => { if (!keep.has(id)) this.sql.exec("DELETE FROM pos WHERE id=?", id); });   // the phone closed it
     if (body.plan && body.enabled !== false) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.ctx.storage.setAlarm(now + 1000); }
-    this.m("lastSync", now); this.m("enabled", body.enabled === false ? 0 : 1);
+    this.cache = null; this.m("lastSync", now); this.m("enabled", body.enabled === false ? 0 : 1);
     if (keep.size && body.enabled !== false) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.ctx.storage.setAlarm(now + 1000); }
     return this.state(now);
   }
@@ -115,27 +123,48 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   state(now) {
     const closes = this.sql.exec("SELECT j FROM closed ORDER BY ts").toArray().map(r => JSON.parse(r.j));
     return { ok: true, v: ENGINE_VERSION, now: now || Date.now(), positions: this.allPos(), closes,
-             lastTick: +this.m("lastTick") || 0, lastPrices: +this.m("lastPrices") || 0, ticks: +this.m("ticks") || 0, win: this.win(now || Date.now()), drive: JSON.parse(this.m("drive") || "null") };
+             lastTick: +this.m("lastTick") || 0, lastPrices: +this.m("lastPrices") || 0, ticks: +this.m("ticks") || 0,
+             stream: { on: !!this.ws, syms: this.wsSyms || "", lastMsgAgoMs: this.wsLast ? (now || Date.now()) - this.wsLast : null, msgs: this.wsMsgs || 0, opens: +this.m("wsOpens") || 0, closes: +this.m("streamCloses") || 0 }, win: this.win(now || Date.now()), drive: JSON.parse(this.m("drive") || "null") };
   }
 
   async tick(now, fetcher) {
-    now = now || Date.now(); const P = this.allPos(); if (!P.length) return { n: 0 };
-    const px = await prices([...new Set(P.map(p => p.tk))], fetcher || fetch, now); let n = 0, priced = 0;
-    P.forEach(p => { const q = px[p.tk]; if (!q) return; priced++;
-      if (p.book === "strict") p.ts = 1e15;                                    // strict exchange: no time exit on the server
-      const pk0 = p.pk; const X = step(p, q.px, now, p.fee); p.last = q.px; if (p.pk !== pk0) p.pkTs = now;
-      if (!X) { this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); return; }
-      const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now,
-                  net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server" };
-      this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now);
-      this.sql.exec("DELETE FROM pos WHERE id=?", p.id); n++; });
+    now = now || Date.now(); const P = this.cached(); if (!P.length) return { n: 0 };
+    const streamOk = this.ws && now - (this.wsLast || 0) < WS_STALE_MS;
+    const tks = [...new Set(P.map(p => p.tk))].filter(t => !(streamOk && /-USD$/.test(t)));   // crypto from the stream while it is alive
+    const px = tks.length ? await prices(tks, fetcher || fetch, now) : {}; let n = 0, priced = 0;
+    P.slice().forEach(p => { const q = px[p.tk]; if (!q) return; priced++; if (this.check(p, q.px, now)) n++; });
+    this.flush();
     this.sql.exec("DELETE FROM closed WHERE ts<?", now - KEEP_CLOSED_MS);
     this.m("lastTick", now); this.m("ticks", (+this.m("ticks") || 0) + 1); if (priced) this.m("lastPrices", now);
     return { n, priced };
   }
 
+  check(p, px, now) {   // one price for one position: same step as the app; returns the close or null
+    if (p.book === "strict") p.ts = 1e15; const pk0 = p.pk, st0 = p.stop, be0 = p.be; const X = step(p, px, now, p.fee); p.last = px; if (p.pk !== pk0) p.pkTs = now;
+    if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat };
+      this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now); this.sql.exec("DELETE FROM pos WHERE id=?", p.id); this.cache = null; return c; }
+    if (p.stop !== st0 || p.be !== be0) this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); else p._dirty = 1;   // a moved stop is saved at once, the rest on flush
+    return null; }
+  cached() { if (!this.cache) this.cache = this.allPos(); return this.cache; }
+  flush() { (this.cache || []).forEach(p => { if (p._dirty) { delete p._dirty; this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); } }); }
+  // --- live crypto stream (Binance bookTicker): every best-price change checks the stops of that coin
+  onQuote(sym, bid, ask, now) { const tk = String(sym).replace(/USDT$/, "-USD"); this.wsLast = now; this.wsMsgs = (this.wsMsgs || 0) + 1; let n = 0;
+    this.cached().slice().forEach(p => { if (p.tk !== tk) return; const px = p.side > 0 ? bid : ask; if (!(px > 0)) return; if (this.check(p, px, now)) n++; });
+    if (n) { this.m("streamCloses", (+this.m("streamCloses") || 0) + n); } return n; }
+  async ensureStream(now, opener) {
+    const syms = [...new Set(this.cached().filter(p => /-USD$/.test(p.tk)).map(p => p.tk.replace(/-USD$/, "usdt").toLowerCase()))].sort().join("/");
+    const alive = this.ws && now - (this.wsLast || this.wsOpen || 0) < WS_STALE_MS;
+    if (!syms) { if (this.ws) { try { this.ws.close(1000, "no crypto positions"); } catch (e) {} this.ws = null; } this.wsSyms = ""; return "none"; }
+    if (alive && syms === this.wsSyms) return "alive";
+    if (this.ws) { try { this.ws.close(1000, "resubscribe"); } catch (e) {} this.ws = null; }
+    try { const url = "https://data-stream.binance.vision/stream?streams=" + syms.split("/").map(x => x + "@bookTicker").join("/");
+      const ws = await (opener || (async u => { const r = await fetch(u, { headers: { Upgrade: "websocket" } }); return r.webSocket; }))(url); if (!ws) return "no_ws";
+      ws.accept && ws.accept(); this.ws = ws; this.wsSyms = syms; this.wsOpen = now; this.wsLast = 0; this.m("wsOpens", (+this.m("wsOpens") || 0) + 1);
+      ws.addEventListener("message", ev => { try { const j = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data)), d = j.data || j; if (d && d.s) this.onQuote(d.s, +d.b, +d.a, Date.now()); } catch (e) {} });
+      ws.addEventListener("close", () => { if (this.ws === ws) this.ws = null; }); ws.addEventListener("error", () => { if (this.ws === ws) this.ws = null; });
+      return "opened"; } catch (e) { this.ws = null; return "error"; } }
   closeRec(p, px, why, now) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px, why, by: p.by, ts: now, net: +(p.side * (px - p.entry) * p.qty - (p.fee || 0.2) / 100 * p.entry * p.qty).toFixed(2), src: "server", origin: p.src || "phone" };
-    this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now); this.sql.exec("DELETE FROM pos WHERE id=?", p.id); return c; }
+    this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now); this.sql.exec("DELETE FROM pos WHERE id=?", p.id); this.cache = null; return c; }
   win(now) { const pl = JSON.parse(this.m("plan") || "null"), min = (pl && pl.min) || 30, W = min * 60000, t0 = Math.floor(now / W) * W, d0 = new Date(now); d0.setUTCHours(0, 0, 0, 0);
     let net = 0, day = 0; this.sql.exec("SELECT j FROM closed").toArray().forEach(r => { const c = JSON.parse(r.j); if (c.ts >= t0) net += c.net; if (c.ts >= d0.getTime()) day += c.net; });
     this.allPos().forEach(p => { if (p.src === "server" && p.last > 0) net += p.side * (p.last - p.entry) * p.qty; });
@@ -167,7 +196,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
         const tgt = (c.tgt && c.side * (c.tgt - px) > 0) ? c.tgt : px * (1 + c.side * 2 * sp / 100), qty = cr ? +(pl.slot / px).toFixed(6) : Math.max(1, Math.floor(pl.slot / px));
         const p = { id: "srv|" + c.tk + "|" + now, book: "strict", tk: c.tk, side: c.side, qty, entry: px, stop: px * (1 - c.side * sp / 100), tgt, sp, pk: px, pkTs: now, be: 0, ts: 1e15, openTs: now,
                     fee: cr ? 0.2 : 0.05, by: "scan", src: "server", why: c.src === "crypto" ? "crypto_analysis" : "scanner_" + (c.grade || "?"), last: px };
-        this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); held.add(c.tk); if (cr) nCr++; else nStk++; free--; room--; H.n++;
+        this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); this.cache = null; held.add(c.tk); if (cr) nCr++; else nStk++; free--; room--; H.n++;
         D.opens.push(c.tk + (c.side > 0 ? "▲" : "▼") + ":ok"); }
     }
     this.m("opensH", JSON.stringify(H)); D.why = D.why || "behind the goal: filling / rotating"; this.m("drive", JSON.stringify(D)); return D;
@@ -175,8 +204,9 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
 
   async alarm() {
     const now = Date.now(); if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
+    try { await this.ensureStream(now); } catch (e) {}
     try { await this.tick(now); } catch (e) {}
-    try { await this.drive(now); } catch (e) {}
+    if (now - (+this.m("lastDrive") || 0) >= DRIVE_MS) { this.m("lastDrive", now); try { await this.drive(now); } catch (e) {} }
     if (this.allPos().length || this.m("plan")) await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
   }
 
