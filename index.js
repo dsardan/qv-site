@@ -75,6 +75,7 @@ function withCors(body, init) {
 }
 
 import { handleEngine } from "./engine.js";
+import { vizApi, vizSite } from "./viz.js";
 export { QVEngine, QVUsers } from "./engine.js";
 export default {
   async fetch(request, env) {
@@ -84,6 +85,8 @@ export default {
     //   relay.<domain>, any ?url= call and the /ws/* routes stay relay-only; everything else is a static file.
     // Invitation-only web app: /api/* (owner), /join/<id> (invitee), /app/* gated by a signed session cookie.
     if (url.hostname.startsWith("engine.") || url.pathname.startsWith("/engine/")) return handleEngine(request, env, url);   // server engine (stops) 1.0
+    if (url.pathname.startsWith("/api/viz/")) return vizApi(request, env, url);                                              // viz allow-list (owner key)
+    if (url.hostname.startsWith("viz.") || url.pathname === "/viz" || url.pathname.startsWith("/viz/")) return vizSite(request, env, url);   // visualisation site (Access + allow-list)
     if (url.pathname.startsWith("/api/")) return inviteApi(request, env, url);
     if (url.pathname.startsWith("/join/")) return joinPage(request, env, url);
     if (url.pathname === "/app") return Response.redirect(url.origin + "/app/", 301);

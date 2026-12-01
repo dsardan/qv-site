@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>QuantView · процессы</title>
+<style>
+:root{--bg:#0a0f1c;--p:#111a2e;--p2:#0e1628;--b:#22304d;--t:#e6ebf5;--m:#8b98b3;--c:#22d3ee;--v:#a78bfa;--g:#22c55e;--r:#f43f5e;--a:#f59e0b}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--t);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;background:rgba(10,15,28,.92);backdrop-filter:blur(6px);border-bottom:1px solid var(--b);padding:10px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header h1{font-size:16px;margin:0;color:var(--c);letter-spacing:.3px}.dot{width:9px;height:9px;border-radius:50%;background:var(--m);display:inline-block;margin-right:6px}
+.dot.on{background:var(--g);box-shadow:0 0 8px var(--g)}.dot.old{background:var(--a)}.mut{color:var(--m)}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+main{max-width:1280px;margin:0 auto;padding:14px 16px 40px;display:grid;gap:14px;grid-template-columns:repeat(12,1fr)}
+section{background:var(--p);border:1px solid var(--b);border-radius:14px;padding:12px 14px;min-width:0;grid-column:span 12}
+@media(min-width:900px){.s6{grid-column:span 6}.s4{grid-column:span 4}.s8{grid-column:span 8}}
+h2{font-size:13px;margin:0 0 8px;color:var(--m);text-transform:uppercase;letter-spacing:.6px;font-weight:700}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.kpi{background:var(--p2);border:1px solid var(--b);border-radius:10px;padding:8px 10px}
+.kpi .l{font-size:11px;color:var(--m)}.kpi .v{font-size:20px;font-weight:800}.pos{color:var(--g)}.neg{color:var(--r)}
+.bar{height:6px;background:#1c2742;border-radius:4px;overflow:hidden;margin-top:6px}.bar>i{display:block;height:100%;background:var(--c)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{padding:5px 6px;border-bottom:1px solid #1b2742;text-align:left;white-space:nowrap}th{color:var(--m);font-weight:600;position:sticky;top:0;background:var(--p)}
+td.n{text-align:right}.tw{overflow:auto;max-height:420px}
+.loops{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}.lp{background:var(--p2);border:1px solid var(--b);border-radius:10px;padding:8px}
+.lp b{color:var(--c)}.tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:6px;border:1px solid var(--b);color:var(--m);margin:1px 2px 1px 0}
+.log{font-family:ui-monospace,monospace;font-size:11.5px;white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto;color:#c7d2e8}
+svg text{font:12px ui-sans-serif,system-ui,sans-serif;fill:var(--t)}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.fn{flex:1 1 140px;background:var(--p2);border:2px solid;border-radius:12px;padding:8px 10px;display:flex;flex-direction:column;font-size:12.5px}.fn b{font-size:14px}.fa{color:#33466e;font-size:18px}@media(max-width:600px){.fa{display:none}.fn{flex-basis:45%}}
+.err{color:var(--r);padding:20px;text-align:center}
+</style>
+</head>
+<body>
+<header><span class="dot" id="dot"></span><h1>QuantView · все процессы</h1><span class="mut mono" id="hdr">загрузка…</span><span style="flex:1"></span><span class="mut" id="me"></span></header>
+<main id="m"><section><div class="mut">Загрузка данных…</div></section></main>
+<script>
+"use strict";
+const $=s=>document.querySelector(s), esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const usd=(x,sg)=>x==null||!isFinite(x)?"—":(sg&&x>0?"+":"")+(x<0?"−$":"$")+Math.abs(x).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const cls=x=>x>0?"pos":(x<0?"neg":""), ago=t=>{ if(!t) return "—"; const s=Math.round((Date.now()-t)/1000); return s<60?s+" с назад":(s<3600?Math.round(s/60)+" мин назад":Math.round(s/3600)+" ч назад"); };
+const side=s=>s>0?'<span class="pos">▲ лонг</span>':'<span class="neg">▼ шорт</span>', tm=t=>t?new Date(t).toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit"}):"—";
+fetch("api/me").then(r=>r.json()).then(j=>{ if(j.email) $("#me").textContent=j.email; }).catch(()=>{});
+function flow(S){ const k=S.kpi||{}, sc=S.scanners||{}, sv=S.server||{}, ru=S.rules||{};
+  const nodes=[["Сканеры",(sc.stocks||[]).length+" акций · "+(sc.crypto||[]).length+" монет","#f59e0b"],["Открытая биржа",(k.openPos||0)+" поз · "+(k.openCloses||0)+" сд.","#a78bfa"],["Правила",(ru.admit||[]).length+" допущ. · "+(ru.good||[]).length+" хорош.","#22d3ee"],["Строгая биржа",(k.strictPos||0)+" поз · "+usd(k.strictEq),"#22c55e"],["Сервер",sv&&sv.on?((sv.pos||0)+" поз · "+(sv.stream&&sv.stream.on?"поток":"5 с")):"выкл","#60a5fa"]];
+  return '<div class="flow">'+nodes.map((n,i)=>`<div class="fn" style="border-color:${n[2]}"><b style="color:${n[2]}">${esc(n[0])}</b><span class="mut">${esc(n[1])}</span></div>`+(i<nodes.length-1?'<span class="fa" aria-hidden="true">→</span>':"")).join("")+'</div>'; }
+function chart(series){ const s=(series||[]).filter(p=>p.s>0||p.o>0); if(s.length<2) return '<div class="mut">Ряд ещё копится (точка в минуту).</div>';
+  const W=1000,H=220,P=34, t0=s[0].t, t1=s[s.length-1].t, vals=[]; s.forEach(p=>{ if(p.s>0) vals.push(p.s); if(p.o>0) vals.push(p.o); }); let lo=Math.min(...vals), hi=Math.max(...vals); if(hi-lo<1){ hi+=0.5; lo-=0.5; }
+  const X=t=>P+(W-2*P)*(t-t0)/Math.max(1,t1-t0), Y=v=>H-P+(-(H-2*P))*(v-lo)/(hi-lo), line=(k,c)=>{ const pts=s.filter(p=>p[k]>0).map(p=>X(p.t).toFixed(1)+","+Y(p[k]).toFixed(1)).join(" "); return `<polyline points="${pts}" fill="none" stroke="${c}" stroke-width="2"/>`; };
+  let ax=""; for(let i=0;i<=4;i++){ const v=lo+(hi-lo)*i/4; ax+=`<line x1="${P}" x2="${W-P}" y1="${Y(v)}" y2="${Y(v)}" stroke="#1b2742"/><text x="4" y="${Y(v)+4}" style="fill:#8b98b3;font-size:11px">${Math.round(v)}</text>`; }
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img" aria-label="Счёт строгой и открытой биржи">${ax}${line("s","#22c55e")}${line("o","#a78bfa")}<text x="${W-P}" y="16" text-anchor="end" style="font-size:11px"><tspan style="fill:#22c55e">— строгая</tspan>  <tspan style="fill:#a78bfa">— открытая</tspan>  <tspan style="fill:#8b98b3">${tm(t0)} → ${tm(t1)}</tspan></text></svg>`; }
+function render(D){ const S=D.snap; if(!S){ $("#m").innerHTML='<section class="err">Приложение ещё не прислало данные. Включите сайт в форме владельца (Приглашения → Сайт визуализации).</section>'; return; }
+  const k=S.kpi||{}, fresh=Date.now()-(D.snapTs||0)<60000; $("#dot").className="dot "+(fresh?"on":"old"); $("#hdr").textContent="v"+S.v+" · снимок "+ago(D.snapTs)+(fresh?"":" (телефон не на связи)");
+  const goalPct=k.goal>0?Math.max(0,Math.min(100,100*(k.win||0)/k.goal)):0, E=D.engine||{}, sv=S.server||{};
+  let h=`<section>${flow(S)}</section>
+  <section><h2>Главное</h2><div class="kpis">
+   <div class="kpi"><div class="l">🔒 Строгая · счёт</div><div class="v mono">${usd(k.strictEq)}</div><div class="mut mono">${k.strictPos} поз · кэш ${usd(k.cash)}</div></div>
+   <div class="kpi"><div class="l">Сегодня</div><div class="v mono ${cls(k.day)}">${usd(k.day,1)}</div></div>
+   <div class="kpi"><div class="l">Окно ${k.goalMin} мин · цель ${usd(k.goal)}</div><div class="v mono ${cls(k.win)}">${usd(k.win,1)}</div><div class="bar"><i style="width:${goalPct}%"></i></div></div>
+   <div class="kpi"><div class="l">🧪 Открытая · счёт</div><div class="v mono">${usd(k.openEq)}</div><div class="mut mono">${k.openPos} поз · ${k.openCloses} сд. · ${k.openWin}% выигр.</div></div>
+   <div class="kpi"><div class="l">☁ Сервер</div><div class="v">${sv.on?'<span class="pos">вкл</span>':'<span class="mut">выкл</span>'}</div><div class="mut mono">${sv.on?(sv.pos||0)+" поз · закрыл "+(sv.applied||0)+" · открыл "+(sv.imported||0):""}${sv.stream?" · поток "+(sv.stream.on?"онлайн":"нет"):""}</div></div>
+   <div class="kpi"><div class="l">C++ ядро</div><div class="mono" style="font-size:12px">${esc(S.xnat||"—")}</div></div>
+  </div></section>
+  <section><h2>Счёт по времени</h2>${chart(D.series)}</section>
+  <section class="s6"><h2>🔒 Позиции строгой (${(S.strict||[]).length})</h2><div class="tw"><table><thead><tr><th>Актив</th><th>Сторона</th><th class="n">Кол-во</th><th class="n">Вход</th><th class="n">Цена</th><th class="n">Итог</th><th class="n">Стоп</th><th>Стратегия</th><th class="n">Мин</th></tr></thead><tbody>${(S.strict||[]).map(p=>`<tr><td><b>${esc(p.tk)}</b></td><td>${side(p.side)}</td><td class="n mono">${p.qty}</td><td class="n mono">${p.avg}</td><td class="n mono">${p.px}</td><td class="n mono ${cls(p.pnl)}">${usd(p.pnl,1)}</td><td class="n mono">${p.stop==null?"—":p.stop}</td><td>${esc(p.by)}</td><td class="n mono">${p.ageMin==null?"—":p.ageMin}</td></tr>`).join("")||'<tr><td colspan="9" class="mut">нет позиций</td></tr>'}</tbody></table></div></section>
+  <section class="s6"><h2>🧪 Позиции открытой (${k.openPos})</h2><div class="tw"><table><thead><tr><th>Актив</th><th>Сторона</th><th class="n">Вход</th><th class="n">Цена</th><th class="n">Итог</th><th class="n">Стоп</th><th class="n">Цель</th><th>Откуда</th></tr></thead><tbody>${(S.open||[]).map(p=>`<tr><td><b>${esc(p.tk)}</b></td><td>${side(p.side)}</td><td class="n mono">${p.entry}</td><td class="n mono">${p.last}</td><td class="n mono ${cls(p.pnl)}">${usd(p.pnl,1)}</td><td class="n mono">${p.stop}${p.be?" ⇡":""}</td><td class="n mono">${p.tgt}</td><td class="mut">${esc(p.why)}</td></tr>`).join("")||'<tr><td colspan="8" class="mut">нет позиций</td></tr>'}</tbody></table></div></section>
+  <section class="s6"><h2>Закрытые сделки строгой</h2><div class="tw"><table><thead><tr><th>Время</th><th>Актив</th><th>Стратегия</th><th class="n">Итог</th><th>Причина</th></tr></thead><tbody>${(S.history||[]).slice().reverse().map(x=>`<tr><td class="mono">${tm(x.ts)}</td><td>${esc(x.tk)}</td><td>${esc(x.by)}</td><td class="n mono ${cls(x.net)}">${usd(x.net,1)}</td><td class="mut">${esc(x.reason)}</td></tr>`).join("")}</tbody></table></div></section>
+  <section class="s6"><h2>Чему учит открытая</h2><div>${(S.rules.admit||[]).map(x=>`<span class="tag">допущена ${esc(x)}</span>`).join("")}${(S.rules.good||[]).map(x=>`<span class="tag" style="border-color:#22c55e;color:#22c55e">${esc(x)}</span>`).join("")||'<span class="mut">хороших активов пока нет</span>'}</div>
+   <table style="margin-top:8px"><thead><tr><th>Причина отказа строгой</th><th class="n">Сделок</th><th class="n">Итог</th><th>Вывод</th></tr></thead><tbody>${(S.rules.why||[]).map(w=>`<tr><td>${esc(w.k)}</td><td class="n mono">${w.n||0}</td><td class="n mono ${cls(w.sum)}">${usd(w.sum,1)}</td><td>${esc(w.verdict)}</td></tr>`).join("")}</tbody></table></section>
+  <section><h2>Контуры управления (${(S.loops||[]).length})</h2><div class="loops">${(S.loops||[]).map(l=>{ const lt=(S.pid&&S.pid.loopTune||{})[l.id]; return `<div class="lp"><b>${esc(l.id)}</b> <span class="tag">${esc(l.kind||"")}</span><div class="mut" style="font-size:12px">${esc(l.ru||l.en||"")}</div><div class="mono" style="font-size:12px">${["sp","y","u","e","n"].filter(x=>l[x]!=null).map(x=>x+"="+l[x]).join(" · ")}</div>${l.st||l.status?`<div style="font-size:12px">${esc(l.st||l.status)}</div>`:""}${lt?`<div class="mut" style="font-size:11px">🧠 ×${lt.to} · ${esc(lt.why)}</div>`:""}</div>`; }).join("")||'<span class="mut">нет данных</span>'}</div></section>
+  <section class="s6"><h2>PID ИИ и нейро-настройка</h2><div class="mono" style="font-size:12px">${S.pid&&S.pid.tune?"CAL ×"+S.pid.tune.cal+" · FLOOR ×"+S.pid.tune.floor+" · RISK ×"+S.pid.tune.risk+" · настроено "+tm(S.pid.tune.ts):"—"}</div>
+   <table style="margin-top:6px"><thead><tr><th>Контур</th><th class="n">уставка</th><th class="n">измер.</th><th class="n">u</th></tr></thead><tbody>${((S.pid&&S.pid.last&&S.pid.last.loops)||[]).map(l=>`<tr><td>${esc(l.id)}</td><td class="n mono">${l.sp==null?"—":(+l.sp).toFixed(3)}</td><td class="n mono">${l.pv==null?"—":(+l.pv).toFixed(3)}</td><td class="n mono">${l.u==null?"—":(+l.u).toFixed(3)}</td></tr>`).join("")}</tbody></table></section>
+  <section class="s6"><h2>Стратегии (распределение капитала)</h2><div class="tw" style="max-height:300px"><table><thead><tr><th>Рынок</th><th>Стратегия</th><th>Вердикт</th><th class="n">Вес</th></tr></thead><tbody>${(S.alloc||[]).map(a=>`<tr><td>${esc(a.mkt)}</td><td>${esc(a.by)}</td><td class="${a.v==="losing"?"neg":(a.v==="earning"?"pos":"")}">${esc(a.v||"")}</td><td class="n mono">${a.w==null?"—":a.w}</td></tr>`).join("")}</tbody></table></div></section>
+  <section class="s6"><h2>Сканеры акций</h2><div class="tw" style="max-height:300px"><table><thead><tr><th>Акция</th><th>Прогноз</th><th class="n">Ход</th><th>Оценка</th><th>Сектор дня</th></tr></thead><tbody>${((S.scanners||{}).stocks||[]).map(x=>`<tr><td>${esc(x.tk)}</td><td>${side(x.dir)}</td><td class="n mono">${x.mv}%</td><td>${esc(x.grade)}</td><td class="mut">${x.sec==="out"?"вне":"в"}</td></tr>`).join("")||'<tr><td colspan="5" class="mut">нет свежих данных</td></tr>'}</tbody></table></div></section>
+  <section class="s6"><h2>Анализ крипты</h2><div class="tw" style="max-height:300px"><table><thead><tr><th>Монета</th><th>Направление</th><th>Прошла порог</th><th class="n">Балл</th></tr></thead><tbody>${((S.scanners||{}).crypto||[]).map(x=>`<tr><td>${esc(x.tk)}</td><td>${x.dir?side(x.dir):'<span class="mut">нет</span>'}</td><td>${x.elig?'<span class="pos">да</span>':'<span class="mut">нет</span>'}</td><td class="n mono">${x.score==null?"—":x.score}</td></tr>`).join("")}</tbody></table></div></section>
+  <section><h2>Журнал приложения (последние 60)</h2><div class="log">${(S.log||[]).slice().reverse().map(esc).join("\n")}</div></section>`;
+  $("#m").innerHTML=h; }
+async function tick(){ try{ const r=await fetch("api/state",{cache:"no-store"}); if(r.status===401||r.status===403){ location.reload(); return; } const j=await r.json(); if(j&&j.ok!==false) render(j); else $("#m").innerHTML='<section class="err">'+esc((j&&j.error)||"нет данных")+'</section>'; }catch(e){ $("#hdr").textContent="нет связи с сервером · повтор…"; } }
+tick(); setInterval(tick,5000);
+</script>
+</body>
+</html>

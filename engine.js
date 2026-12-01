@@ -96,7 +96,16 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   constructor(ctx, env) { this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS pos (id TEXT PRIMARY KEY, j TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS closed (id TEXT PRIMARY KEY, j TEXT NOT NULL, ts INTEGER NOT NULL)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)"); }
+    this.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS vizh (ts INTEGER PRIMARY KEY, j TEXT NOT NULL)"); }
+  // --- visualisation: the phone's snapshot of all processes (owner 2.12 01:12) + a per-minute series for the charts (3 days)
+  vizPut(snap, now) { if (!snap || typeof snap !== "object") return { ok: false }; const txt = JSON.stringify(snap); if (txt.length > 900000) return { ok: false, why: "too_big" };
+    this.m("viz", txt); this.m("vizTs", now); const mk = Math.floor(now / 60000) * 60000, k = snap.kpi || {};
+    this.sql.exec("INSERT OR REPLACE INTO vizh (ts,j) VALUES (?,?)", mk, JSON.stringify({ s: k.strictEq, o: k.openEq, d: k.day, w: k.win, n: k.strictPos, no: k.openPos }));
+    this.sql.exec("DELETE FROM vizh WHERE ts<?", now - 3 * 864e5); return { ok: true, bytes: txt.length }; }
+  vizGet(now) { let snap = null; try { snap = JSON.parse(this.m("viz") || "null"); } catch (e) {}
+    const series = this.sql.exec("SELECT ts, j FROM vizh ORDER BY ts").toArray().map(r => Object.assign({ t: r.ts }, JSON.parse(r.j)));
+    return { ok: true, now, snapTs: +this.m("vizTs") || 0, snap, series, engine: this.state(now) }; }
   m(k, v) { if (v === undefined) { const r = this.sql.exec("SELECT v FROM meta WHERE k=?", k).toArray()[0]; return r ? r.v : null; } this.sql.exec("INSERT OR REPLACE INTO meta (k,v) VALUES (?,?)", k, String(v)); }
   allPos() { return this.sql.exec("SELECT j FROM pos").toArray().map(r => JSON.parse(r.j)); }
 
@@ -214,6 +223,8 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const url = new URL(request.url), now = Date.now();
     if (request.method === "POST" && url.pathname.endsWith("/sync")) { let b = {}; try { b = await request.json(); } catch (e) {} return Response.json(await this.sync(b, now)); }
     if (url.pathname.endsWith("/state")) return Response.json(this.state(now));
+    if (request.method === "POST" && url.pathname.endsWith("/viz")) { let b = null; try { b = await request.json(); } catch (e) {} return Response.json(this.vizPut(b, now)); }
+    if (url.pathname.endsWith("/vizstate")) return Response.json(this.vizGet(now));
     return new Response("not found", { status: 404 });
   }
 }

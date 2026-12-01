@@ -7,12 +7,15 @@
   "routes": [
     { "pattern": "futuretrainingnow.com", "custom_domain": true },
     { "pattern": "relay.futuretrainingnow.com", "custom_domain": true },
-    { "pattern": "engine.futuretrainingnow.com", "custom_domain": true }
+    { "pattern": "engine.futuretrainingnow.com", "custom_domain": true },
+    { "pattern": "viz.futuretrainingnow.com", "custom_domain": true }
   ],
   // Server engine (stage 1: the server keeps the stops of both exchanges). SQLite Durable Objects work on Workers Free.
   "durable_objects": { "bindings": [ { "name": "QV_ENGINE", "class_name": "QVEngine" }, { "name": "QV_USERS", "class_name": "QVUsers" } ] },
   "migrations": [ { "tag": "engine-v1", "new_sqlite_classes": ["QVEngine", "QVUsers"] } ],
   // Invitations (id + owner label + expiry + counter only). Secret ADMIN_KEY is set in the dashboard, never in git.
+  // ACCESS_TEAM / ACCESS_AUD (viz site) are set in the dashboard; keep them across deploys.
+  "keep_vars": true,
   "kv_namespaces": [{ "binding": "INVITES", "id": "75f5bb5ee1f6463bb20419f169e3a553" }],
   "assets": {
     "directory": "./site",

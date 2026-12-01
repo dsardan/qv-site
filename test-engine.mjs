@@ -91,4 +91,12 @@ let polled = []; const f8 = async (u) => { polled.push(String(u)); if (String(u)
 await E8.sync({ positions: [{ id: "a", book: "strict", tk: "AAPL", side: 1, qty: 3, entry: 200, stop: 196 }, { id: "e", book: "strict", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, stop: 2950 }] }, t8 + 1000);
 E8.wsLast = t8 + 4000; r = await E8.tick(t8 + 5000, f8);
 T("poll: AAPL from one batched Yahoo call, closed at 196; ETH not polled while the stream lives", polled.length === 1 && polled[0].includes("spark") && r.n === 1 && !polled.some(u => u.includes("binance")));
+// 9) viz: phone snapshot + per-minute series, 3 days kept
+const E9 = new QVEngine(ctxOf(), {}); const t9 = 1796400000000;
+T("viz: refuses non-object", E9.vizPut(null, t9).ok === false);
+for (let k = 0; k < 5; k++) E9.vizPut({ v: "974", kpi: { strictEq: 10000 + k, openEq: 9000 + k, day: k, win: k, strictPos: 2, openPos: 3 } }, t9 + k * 60000);
+E9.vizPut({ v: "974", kpi: { strictEq: 10010 } }, t9 + 4 * 60000 + 20000);
+let V9 = E9.vizGet(t9 + 5 * 60000); T("viz: 5 minute points, same minute overwritten, last snapshot kept", V9.series.length === 5 && V9.series[4].s === 10010 && V9.snap.kpi.strictEq === 10010 && V9.snapTs === t9 + 4 * 60000 + 20000 && V9.engine);
+E9.vizPut({ kpi: { strictEq: 1 } }, t9 + 3 * 864e5 + 120000); V9 = E9.vizGet(t9 + 3 * 864e5 + 120000); T("viz: points older than 3 days dropped", V9.series.length === 4);
+T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).why === "too_big");
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);
