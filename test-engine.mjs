@@ -46,5 +46,34 @@ const env = { QV_ENGINE: stubNS(QVEngine), QV_USERS: stubNS(QVUsers) }; const to
 let res = await handleEngine(new Request("https://engine.x/engine/state"), env, new URL("https://engine.x/engine/state")); T("no token → 401", res.status === 401);
 res = await handleEngine(new Request("https://engine.x/engine/sync", { method: "POST", headers: { "x-qv-token": tok }, body: JSON.stringify({ positions: [{ tk: "NVDA", side: 1, qty: 2, entry: 180, stop: 176 }] }) }), env, new URL("https://engine.x/engine/sync"));
 const js = await res.json(); T("sync with token → stored, CORS", res.status === 200 && js.positions.length === 1 && res.headers.get("access-control-allow-origin") === "*");
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.0");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.1");
+// 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
+const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
+const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
+  { tk: "NOW", side: 1, mv: 12, grade: "B", src: "scan" }, { tk: "HON", side: 1, mv: 9, grade: "A", stop: 196, tgt: 224, src: "scan" }, { tk: "KO", side: -1, mv: -4, grade: "A", src: "scan" },
+  { tk: "XYZ", side: 1, mv: 9, grade: "C", src: "scan" }, { tk: "SOL-USD", side: -1, mv: 0, src: "crypto" } ] };
+await E7.sync({ positions: [], plan }, t7);
+let D = await E7.drive(t7 + 60000, async () => new Response("{}")); T("phone online → the server does not trade", D.opens.length === 0 && /phone online/.test(D.why));
+const q7 = { HON: [200, 1.2], NOW: [88, 0.8], KO: [60, 0.9], "SOL-USD": [150, -2.5] };
+const f7 = async (u) => { u = String(u); if (u.includes("binance")) return new Response(JSON.stringify([{ symbol: "SOLUSDT", lastPrice: "150", priceChangePercent: "-2.5" }]));
+  const tk = decodeURIComponent(u.split("/chart/")[1].split("?")[0]), v = q7[tk]; if (!v) return new Response("{}", { status: 404 });
+  return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: v[0], regularMarketTime: (t7 + 5 * 60000) / 1000, chartPreviousClose: v[0] / (1 + v[1] / 100) } }] } })); };
+D = await E7.drive(t7 + 5 * 60000, f7); let S7 = E7.state(t7 + 5 * 60000);
+const tks = S7.positions.map(p => p.tk + (p.side > 0 ? "L" : "S")).sort().join(",");
+T("phone away, behind the goal → opens the best: HON (A) first, then KO short is against the day (KO rising) → skipped, ≤ 2 per tick: " + tks + " / " + D.opens.join(" "), tks === "HONL,NOWL" && D.opens.includes("KO:against_day"));
+const hon = S7.positions.find(p => p.tk === "HON"); T("HON: scanner stop 196 (2 %) and target 224 kept, src server", hon && Math.abs(hon.stop - 196) < 1e-9 && hon.tgt === 224 && hon.src === "server");
+D = await E7.drive(t7 + 6 * 60000, f7); S7 = E7.state(t7 + 6 * 60000); T("crypto slot: SOL short (falling) opened; stock slots full (2) — XYZ grade C never taken", S7.positions.some(p => p.tk === "SOL-USD" && p.side === -1) && !S7.positions.some(p => p.tk === "XYZ"));
+// rotation: all full, NOW in profit and stalled for > 1 h after > 2 h → closed in profit for a fresher candidate
+const now7 = t7 + 4 * 3600e3; const P7 = E7.allPos(); P7.forEach(p => { if (p.tk === "NOW") { p.last = 90; p.pkTs = t7; p.openTs = t7; } if (p.tk === "HON") { p.last = 199; p.pkTs = t7; p.openTs = t7; } ctx7.storage.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); });
+let pl2 = JSON.parse(E7.m("plan")); pl2.cand.push({ tk: "MU", side: 1, mv: 9, grade: "A", src: "scan" }); E7.m("plan", JSON.stringify(pl2)); q7.MU = [100, 2];
+const f7b = async (u) => { u = String(u); if (u.includes("binance")) return f7(u); const tk = decodeURIComponent(u.split("/chart/")[1].split("?")[0]), v = q7[tk]; if (!v) return new Response("{}", { status: 404 });
+  return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: v[0], regularMarketTime: (now7 - 60000) / 1000, chartPreviousClose: v[0] / (1 + v[1] / 100) } }] } })); };
+D = await E7.drive(now7, f7b); S7 = E7.state(now7);
+T("rotation: NOW (+2.3 %, stalled) closed in profit, HON (−0.5 %) never rotated, MU opened: " + D.rot.join(" ") + " / " + D.opens.join(" "), D.rot.length === 1 && /^NOW \+/.test(D.rot[0]) && S7.positions.some(p => p.tk === "MU") && S7.positions.some(p => p.tk === "HON"));
+// goal reached → no new entries
+pl2 = JSON.parse(E7.m("plan")); pl2.goal = 1; E7.m("plan", JSON.stringify(pl2)); D = await E7.drive(now7 + 60000, f7b); T("window goal reached → no new entries", /goal reached/.test(D.why) && D.opens.length === 0);
+// the phone takes server opens: imported ones leave, refused ones are dropped, others stay until the phone answers
+const ids = E7.allPos().filter(p => p.src === "server").map(p => p.id);
+S7 = await E7.sync({ positions: [], imported: [ids[0]], drop: [ids[1]], plan: pl2 }, now7 + 120000);
+T("sync: imported / dropped server opens removed, the rest kept for the phone", !S7.positions.some(p => p.id === ids[0] || p.id === ids[1]) && S7.positions.length === ids.length - 2);
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);

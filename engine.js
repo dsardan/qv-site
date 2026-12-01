@@ -5,9 +5,15 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.0";
+export const ENGINE_VERSION = "1.1";
 const MAX_USERS = 5, TICK_MS = 30000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
+// 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
+// opens positions toward the owner's window goal from the last candidate lists the phone sent (his scanners: grade A first, then B;
+// crypto analysis that passed its threshold), only in the direction of the day (rising → long, falling → short), stop ≤ 4 %;
+// behind the goal with every slot full it rotates: closes a stalled position that is IN PROFIT (exits only in profit or by stop) for a fresher candidate.
+// The phone takes the server's opens into its own books on the next sync.
+const AWAY_MS = 3 * 60000, MAX_OPENS_TICK = 2, MAX_OPENS_HOUR = 10, ROT_AGE_MS = 120 * 60000, ROT_FLAT_MS = 60 * 60000;
 
 // --- the exchange step: line for line the app's QEXLab.step / qe::exchange::labstep (checked against qv-native vectors kind 12)
 export function step(P, px, now, feePct) {
@@ -55,6 +61,28 @@ export async function prices(tks, fetcher, now) {
   return out;
 }
 
+// --- price + day direction for candidates (rising → long, falling → short)
+export async function quotesDir(tks, fetcher, now) {
+  const out = {}, crypto = tks.filter(t => /-USD$/.test(t)), stocks = tks.filter(t => !/-USD$/.test(t)).slice(0, 15);
+  if (crypto.length) { try { const syms = crypto.map(t => t.replace(/-USD$/, "USDT"));
+      const r = await fetcher("https://data-api.binance.vision/api/v3/ticker/24hr?symbols=" + encodeURIComponent(JSON.stringify(syms)));
+      if (r.ok) (await r.json() || []).forEach(x => { const t = String(x.symbol).replace(/USDT$/, "-USD"), v = +x.lastPrice, ch = +x.priceChangePercent; if (v > 0 && isFinite(ch)) out[t] = { px: v, ts: now, dir: ch > 0 ? 1 : (ch < 0 ? -1 : 0), ch }; }); } catch (e) {} }
+  await Promise.all(stocks.map(async t => { try {
+      const r = await fetcher("https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(t) + "?range=1d&interval=5m"); if (!r.ok) return;
+      const j = await r.json(), m = j && j.chart && j.chart.result && j.chart.result[0] && j.chart.result[0].meta; const v = m && +m.regularMarketPrice, at = m && +m.regularMarketTime * 1000, pc = m && +(m.chartPreviousClose || m.previousClose);
+      if (v > 0 && at > 0 && pc > 0 && now - at <= STALE_MS) { const ch = (v / pc - 1) * 100; out[t] = { px: v, ts: at, dir: ch > 0 ? 1 : (ch < 0 ? -1 : 0), ch }; } } catch (e) {} }));
+  return out;
+}
+export function cleanPlan(p) {
+  if (!p || typeof p !== "object") return null; const goal = +p.goal, min = Math.max(5, Math.min(240, +p.min || 30));
+  const C = (Array.isArray(p.cand) ? p.cand : []).slice(0, 40).map(c => { const tk = String(c && c.tk || "").toUpperCase(); if (!/^[A-Z0-9.^=\-]{1,24}$/.test(tk)) return null;
+      const side = c.side > 0 ? 1 : (c.side < 0 ? -1 : 0); if (!side) return null; const g = String(c.grade || "").toUpperCase().slice(0, 2);
+      return { tk, side, mv: +c.mv || 0, grade: g, stop: +c.stop > 0 ? +c.stop : null, tgt: +c.tgt > 0 ? +c.tgt : null, src: String(c.src || "scan").slice(0, 12) }; }).filter(Boolean);
+  return { goal: goal > 0 ? goal : 0, min, slot: Math.max(50, Math.min(20000, +p.slot || 900)), maxStk: Math.max(0, Math.min(30, +p.maxStk || 12)), maxCr: Math.max(0, Math.min(30, +p.maxCr || 8)),
+           dayLoss: Math.max(0, +p.dayLoss || 0), cand: C, ts: +p.ts || 0 };
+}
+export function rank(C) { const gr = g => g === "A" ? 0 : (g === "B" ? 1 : 2); return C.slice().sort((a, b) => (gr(a.grade) - gr(b.grade)) || (Math.abs(b.mv) - Math.abs(a.mv))); }
+
 // --- one user's engine
 export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite storage
   constructor(ctx, env) { this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql;
@@ -70,10 +98,15 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const closedIds = new Set(this.sql.exec("SELECT id FROM closed").toArray().map(r => r.id));
     const incoming = (Array.isArray(body.positions) ? body.positions : []).slice(0, 200).map(cleanPos).filter(Boolean);
     const keep = new Set(); const old = {}; this.allPos().forEach(p => { old[p.id] = p; });
+    (body.imported || []).forEach(id => { id = String(id); if (old[id] && old[id].src === "server") this.sql.exec("DELETE FROM pos WHERE id=?", id); delete old[id]; });   // the phone took it into its books
+    (body.drop || []).forEach(id => { id = String(id); const o = old[id]; if (o && o.src === "server") { this.sql.exec("DELETE FROM pos WHERE id=?", id); delete old[id]; } });   // the phone refused it
+    Object.keys(old).forEach(id => { if (old[id].src === "server") keep.add(id); });                     // server opens wait for the phone
+    if (body.plan) { const pl = cleanPlan(body.plan); if (pl) this.m("plan", JSON.stringify(pl)); }
     incoming.forEach(p => { if (closedIds.has(p.id)) return;                                            // closed here, phone has not seen it yet
       const o = old[p.id]; if (o) { p.pk = p.side * (o.pk - p.pk) > 0 ? o.pk : p.pk; if (p.side * (o.stop - p.stop) > 0) p.stop = o.stop; p.be = (o.be || p.be) ? 1 : 0; }   // never loosen a stop
       this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); keep.add(p.id); });
     Object.keys(old).forEach(id => { if (!keep.has(id)) this.sql.exec("DELETE FROM pos WHERE id=?", id); });   // the phone closed it
+    if (body.plan && body.enabled !== false) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.ctx.storage.setAlarm(now + 1000); }
     this.m("lastSync", now); this.m("enabled", body.enabled === false ? 0 : 1);
     if (keep.size && body.enabled !== false) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.ctx.storage.setAlarm(now + 1000); }
     return this.state(now);
@@ -82,7 +115,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   state(now) {
     const closes = this.sql.exec("SELECT j FROM closed ORDER BY ts").toArray().map(r => JSON.parse(r.j));
     return { ok: true, v: ENGINE_VERSION, now: now || Date.now(), positions: this.allPos(), closes,
-             lastTick: +this.m("lastTick") || 0, lastPrices: +this.m("lastPrices") || 0, ticks: +this.m("ticks") || 0 };
+             lastTick: +this.m("lastTick") || 0, lastPrices: +this.m("lastPrices") || 0, ticks: +this.m("ticks") || 0, win: this.win(now || Date.now()), drive: JSON.parse(this.m("drive") || "null") };
   }
 
   async tick(now, fetcher) {
@@ -90,7 +123,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const px = await prices([...new Set(P.map(p => p.tk))], fetcher || fetch, now); let n = 0, priced = 0;
     P.forEach(p => { const q = px[p.tk]; if (!q) return; priced++;
       if (p.book === "strict") p.ts = 1e15;                                    // strict exchange: no time exit on the server
-      const X = step(p, q.px, now, p.fee);
+      const pk0 = p.pk; const X = step(p, q.px, now, p.fee); p.last = q.px; if (p.pk !== pk0) p.pkTs = now;
       if (!X) { this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); return; }
       const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now,
                   net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server" };
@@ -101,10 +134,50 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     return { n, priced };
   }
 
+  closeRec(p, px, why, now) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px, why, by: p.by, ts: now, net: +(p.side * (px - p.entry) * p.qty - (p.fee || 0.2) / 100 * p.entry * p.qty).toFixed(2), src: "server", origin: p.src || "phone" };
+    this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now); this.sql.exec("DELETE FROM pos WHERE id=?", p.id); return c; }
+  win(now) { const pl = JSON.parse(this.m("plan") || "null"), min = (pl && pl.min) || 30, W = min * 60000, t0 = Math.floor(now / W) * W, d0 = new Date(now); d0.setUTCHours(0, 0, 0, 0);
+    let net = 0, day = 0; this.sql.exec("SELECT j FROM closed").toArray().forEach(r => { const c = JSON.parse(r.j); if (c.ts >= t0) net += c.net; if (c.ts >= d0.getTime()) day += c.net; });
+    this.allPos().forEach(p => { if (p.src === "server" && p.last > 0) net += p.side * (p.last - p.entry) * p.qty; });
+    return { t0, min, net: +net.toFixed(2), day: +day.toFixed(2), goal: (pl && pl.goal) || 0 }; }
+  async drive(now, fetcher) {
+    const pl = JSON.parse(this.m("plan") || "null"); const away = now - (+this.m("lastSync") || 0) > AWAY_MS;
+    const D = { ts: now, away, opens: [], rot: [], why: "" };
+    if (!pl || !pl.goal) { D.why = "no plan from the phone"; this.m("drive", JSON.stringify(D)); return D; }
+    if (!away) { D.why = "phone online: the phone trades"; this.m("drive", JSON.stringify(D)); return D; }
+    const W = this.win(now); D.win = W;
+    if (pl.dayLoss > 0 && W.day <= -pl.dayLoss) { D.why = "day loss limit"; this.m("drive", JSON.stringify(D)); return D; }
+    if (W.net >= W.goal) { D.why = "window goal reached: keep positions, no new entries"; this.m("drive", JSON.stringify(D)); return D; }
+    const P = this.allPos().filter(p => p.book === "strict"), held = new Set(P.map(p => p.tk)); let nStk = P.filter(p => !/-USD$/.test(p.tk)).length, nCr = P.length - nStk;
+    const hk = Math.floor(now / 3600e3), H = JSON.parse(this.m("opensH") || "{}"); if (H.h !== hk) { H.h = hk; H.n = 0; }
+    let free = Math.max(0, pl.maxStk - nStk) + Math.max(0, pl.maxCr - nCr), room = Math.min(MAX_OPENS_TICK, MAX_OPENS_HOUR - H.n);
+    const C = rank(pl.cand.filter(c => !held.has(c.tk) && (c.grade === "A" || c.grade === "B" || c.src === "crypto") && (c.src === "crypto" || Math.abs(c.mv) >= 3)));
+    // rotation: behind the goal, no free slot → close one stalled position that is in profit
+    if (!free && C.length && room > 0) {
+      const cand = P.filter(p => p.last > 0 && now - (p.openTs || p.ts0 || 0) > ROT_AGE_MS && now - (p.pkTs || 0) > ROT_FLAT_MS && p.side * (p.last / p.entry - 1) * 100 > (p.fee || 0.2) + 0.3)
+        .sort((a, b) => (a.side * (a.last / a.entry - 1)) - (b.side * (b.last / b.entry - 1)));
+      if (cand.length) { const c = this.closeRec(cand[0], cand[0].last, "rotate", now); D.rot.push(c.tk + " +" + c.net); held.delete(c.tk); free = 1; if (/-USD$/.test(c.tk)) nCr--; else nStk--; }
+    }
+    if (free > 0 && room > 0 && C.length) {
+      const Q = await quotesDir(C.slice(0, 15).map(c => c.tk), fetcher || fetch, now);
+      for (const c of C) { if (room <= 0 || free <= 0) break; const q = Q[c.tk]; if (!q) continue;
+        const cr = /-USD$/.test(c.tk); if (cr ? nCr >= pl.maxCr : nStk >= pl.maxStk) continue;
+        if (q.dir !== c.side) { D.opens.push(c.tk + ":against_day"); continue; }                      // falling → short, rising → long
+        const px = q.px; let sp = c.stop ? Math.abs(px - c.stop) / px * 100 : 0; if (!(sp > 0 && sp <= 4 && c.side * (px - c.stop) > 0)) sp = 2;
+        const tgt = (c.tgt && c.side * (c.tgt - px) > 0) ? c.tgt : px * (1 + c.side * 2 * sp / 100), qty = cr ? +(pl.slot / px).toFixed(6) : Math.max(1, Math.floor(pl.slot / px));
+        const p = { id: "srv|" + c.tk + "|" + now, book: "strict", tk: c.tk, side: c.side, qty, entry: px, stop: px * (1 - c.side * sp / 100), tgt, sp, pk: px, pkTs: now, be: 0, ts: 1e15, openTs: now,
+                    fee: cr ? 0.2 : 0.05, by: "scan", src: "server", why: c.src === "crypto" ? "crypto_analysis" : "scanner_" + (c.grade || "?"), last: px };
+        this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); held.add(c.tk); if (cr) nCr++; else nStk++; free--; room--; H.n++;
+        D.opens.push(c.tk + (c.side > 0 ? "▲" : "▼") + ":ok"); }
+    }
+    this.m("opensH", JSON.stringify(H)); D.why = D.why || "behind the goal: filling / rotating"; this.m("drive", JSON.stringify(D)); return D;
+  }
+
   async alarm() {
     const now = Date.now(); if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
     try { await this.tick(now); } catch (e) {}
-    if (this.allPos().length) await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
+    try { await this.drive(now); } catch (e) {}
+    if (this.allPos().length || this.m("plan")) await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
   }
 
   async fetch(request) {
