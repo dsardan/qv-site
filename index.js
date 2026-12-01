@@ -74,6 +74,8 @@ function withCors(body, init) {
   return new Response(body, { ...(init || {}), headers: h });
 }
 
+import { handleEngine } from "./engine.js";
+export { QVEngine, QVUsers } from "./engine.js";
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -81,6 +83,7 @@ export default {
     // The same Worker serves the website (./site, via the ASSETS binding) on every host that is not the relay:
     //   relay.<domain>, any ?url= call and the /ws/* routes stay relay-only; everything else is a static file.
     // Invitation-only web app: /api/* (owner), /join/<id> (invitee), /app/* gated by a signed session cookie.
+    if (url.hostname.startsWith("engine.") || url.pathname.startsWith("/engine/")) return handleEngine(request, env, url);   // server engine (stops) 1.0
     if (url.pathname.startsWith("/api/")) return inviteApi(request, env, url);
     if (url.pathname.startsWith("/join/")) return joinPage(request, env, url);
     if (url.pathname === "/app") return Response.redirect(url.origin + "/app/", 301);
