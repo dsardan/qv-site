@@ -47,7 +47,13 @@ const env = { QV_ENGINE: stubNS(QVEngine), QV_USERS: stubNS(QVUsers) }; const to
 let res = await handleEngine(new Request("https://engine.x/engine/state"), env, new URL("https://engine.x/engine/state")); T("no token → 401", res.status === 401);
 res = await handleEngine(new Request("https://engine.x/engine/sync", { method: "POST", headers: { "x-qv-token": tok }, body: JSON.stringify({ positions: [{ tk: "NVDA", side: 1, qty: 2, entry: 180, stop: 176 }] }) }), env, new URL("https://engine.x/engine/sync"));
 const js = await res.json(); T("sync with token → stored, CORS", res.status === 200 && js.positions.length === 1 && res.headers.get("access-control-allow-origin") === "*");
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.2");
+// 6b) audit 2.12: the registry is asked once per isolate for an accepted token, every time for a refused one
+{ let regCalls = 0; const NS = stubNS(QVUsers), env2 = { QV_ENGINE: stubNS(QVEngine), QV_USERS: { idFromName: NS.idFromName, get: (id) => { const o = NS.get(id); return { fetch: (rq) => { regCalls++; return o.fetch(rq); } }; } } };
+  const call = (t) => handleEngine(new Request("https://engine.x/engine/state", { headers: { "x-qv-token": t } }), env2, new URL("https://engine.x/engine/state"));
+  const t1 = "f".repeat(31) + "1"; await call(t1); const c1 = regCalls; await call(t1); await call(t1); T("accepted token: registry asked once, then remembered", c1 === 1 && regCalls === 1);
+  for (let i = 2; i <= 5; i++) await call("f".repeat(31) + i); const c5 = regCalls; const r6 = await call("e".repeat(32)), r6b = await call("e".repeat(32));
+  T("6th token refused (403) and never remembered", c5 === 5 && r6.status === 403 && r6b.status === 403 && regCalls === 7); }
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.3");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [

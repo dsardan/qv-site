@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.2";
+export const ENGINE_VERSION = "1.3";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -13,6 +13,7 @@ export const ENGINE_VERSION = "1.2";
 const PAUSE_UNTIL = Date.UTC(2026, 11, 3, 0, 5);   // 03.12 02:05 Israel time
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
+const KNOWN = new Set();   // tokens accepted by the registry, per isolate (never more than MAX_USERS can be accepted)
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
 // opens positions toward the owner's window goal from the last candidate lists the phone sent (his scanners: grade A first, then B;
 // crypto analysis that passed its threshold), only in the direction of the day (rising → long, falling → short), stop ≤ 4 %;
@@ -261,7 +262,9 @@ export async function handleEngine(request, env, url) {
   if (url.pathname.endsWith("/health")) return cors(Response.json({ ok: true, v: ENGINE_VERSION, bound: !!(env && env.QV_ENGINE) }));
   if (!env || !env.QV_ENGINE || !env.QV_USERS) return cors(Response.json({ ok: false, why: "engine not bound" }, { status: 503 }));
   const t = (request.headers.get("x-qv-token") || "").toLowerCase(); if (!TOKEN.test(t)) return cors(Response.json({ ok: false, why: "token" }, { status: 401 }));
-  const reg = await env.QV_USERS.get(env.QV_USERS.idFromName("registry")).fetch("https://u/?t=" + t); if (!reg.ok) return cors(reg);
+  /* audit 2.12: the registry is a Durable Object — asking it on every call doubled the DO requests of the phone (/sync every 30 s + /viz every 15 s
+     = 8 640 extra requests a day, not seen by the engine's own budget guard). An accepted token is remembered for the life of this Worker isolate. */
+  if (!KNOWN.has(t)) { const reg = await env.QV_USERS.get(env.QV_USERS.idFromName("registry")).fetch("https://u/?t=" + t); if (!reg.ok) return cors(reg); if (KNOWN.size < 64) KNOWN.add(t); }
   const stub = env.QV_ENGINE.get(env.QV_ENGINE.idFromName(t));
   return cors(await stub.fetch(new Request("https://e" + url.pathname, request)));
 }
