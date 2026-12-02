@@ -7,7 +7,7 @@
 
 export const ENGINE_VERSION = "1.2";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
-// Binance stream (bookTicker over WebSocket, long → bid, short → ask): reaction ≈ network time Binance → Cloudflare (sub-second);
+// Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
 // reconnects the stream, polls stocks, REST fallback for crypto when the stream is down; entries toward the goal every 30 s.
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
@@ -133,7 +133,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const closes = this.sql.exec("SELECT j FROM closed ORDER BY ts").toArray().map(r => JSON.parse(r.j));
     return { ok: true, v: ENGINE_VERSION, now: now || Date.now(), positions: this.allPos(), closes,
              lastTick: +this.m("lastTick") || 0, lastPrices: +this.m("lastPrices") || 0, ticks: +this.m("ticks") || 0,
-             stream: { on: !!this.ws, syms: this.wsSyms || "", lastMsgAgoMs: this.wsLast ? (now || Date.now()) - this.wsLast : null, msgs: this.wsMsgs || 0, opens: +this.m("wsOpens") || 0, closes: +this.m("streamCloses") || 0 }, win: this.win(now || Date.now()), drive: JSON.parse(this.m("drive") || "null") };
+             budget: this.budget(), stream: { on: !!this.ws, syms: this.wsSyms || "", lastMsgAgoMs: this.wsLast ? (now || Date.now()) - this.wsLast : null, msgs: this.wsMsgs || 0, opens: +this.m("wsOpens") || 0, closes: +this.m("streamCloses") || 0 }, win: this.win(now || Date.now()), drive: JSON.parse(this.m("drive") || "null") };
   }
 
   async tick(now, fetcher) {
@@ -156,20 +156,31 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     return null; }
   cached() { if (!this.cache) this.cache = this.allPos(); return this.cache; }
   flush() { (this.cache || []).forEach(p => { if (p._dirty) { delete p._dirty; this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); } }); }
-  // --- live crypto stream (Binance bookTicker): every best-price change checks the stops of that coin
-  onQuote(sym, bid, ask, now) { const tk = String(sym).replace(/USDT$/, "-USD"); this.wsLast = now; this.wsMsgs = (this.wsMsgs || 0) + 1; let n = 0;
+  // --- billable units per UTC day (owner 2.12 12:25: the Free plan stopped at 100 000 DO requests — the bookTicker stream sent ~1.2 M messages/hour).
+  // Cloudflare counts HTTP requests and alarms as 1, incoming WebSocket messages 20:1. Over BUDGET_STREAM the stream closes (stops fall back to 5-s REST
+  // polling, outbound fetches are not DO requests); over BUDGET_SLOW the alarm slows to 30 s. Budget from env DO_DAY_BUDGET (default 90 000).
+  bill(u, now) { const d = new Date(now || Date.now()).toISOString().slice(0, 10); if (this.billD !== d) { this.billD = d; this.billN = +(this.m("bill|" + d) || 0); }
+    this.billN += u; this.billU = (this.billU || 0) + u; if (this.billU >= 50) { this.billU = 0; this.m("bill|" + d, Math.round(this.billN)); } return this.billN; }
+  budget() { const b = +((this.env && this.env.DO_DAY_BUDGET) || 90000); return { b, n: Math.round(this.billN || 0), stream: (this.billN || 0) < b * 0.85, slow: (this.billN || 0) >= b * 0.95 }; }
+  // --- live crypto stream (Binance !miniTicker@arr: one message per second with every changed coin; vc 1.3, was bookTicker per coin)
+  onQuote(sym, bid, ask, now, counted) { const tk = String(sym).replace(/USDT$/, "-USD"); this.wsLast = now; if (!counted) this.wsMsgs = (this.wsMsgs || 0) + 1; let n = 0;
     this.cached().slice().forEach(p => { if (p.tk !== tk) return; const px = p.side > 0 ? bid : ask; if (!(px > 0)) return; if (this.check(p, px, now)) n++; });
     if (n) { this.m("streamCloses", (+this.m("streamCloses") || 0) + n); } return n; }
   async ensureStream(now, opener) {
     const syms = [...new Set(this.cached().filter(p => /-USD$/.test(p.tk)).map(p => p.tk.replace(/-USD$/, "usdt").toLowerCase()))].sort().join("/");
     const alive = this.ws && now - (this.wsLast || this.wsOpen || 0) < WS_STALE_MS;
     if (!syms) { if (this.ws) { try { this.ws.close(1000, "no crypto positions"); } catch (e) {} this.ws = null; } this.wsSyms = ""; return "none"; }
+    if (!this.budget().stream) { if (this.ws) { try { this.ws.close(1000, "daily budget"); } catch (e) {} this.ws = null; } return "budget"; }
+    if (alive && this.wsSet && syms.split("/").every(x => this.wsSet.has(x))) { this.wsSyms = syms; this.wsSet = new Set(syms.split("/")); return "alive"; }
     if (alive && syms === this.wsSyms) return "alive";
     if (this.ws) { try { this.ws.close(1000, "resubscribe"); } catch (e) {} this.ws = null; }
-    try { const url = "https://data-stream.binance.vision/stream?streams=" + syms.split("/").map(x => x + "@bookTicker").join("/");
+    if (this.ws && alive) { this.wsSyms = syms; this.wsSet = new Set(syms.split("/")); return "alive"; }   /* one all-market stream: a new coin needs no resubscribe */
+    try { const url = "https://data-stream.binance.vision/ws/!miniTicker@arr";
       const ws = await (opener || (async u => { const r = await fetch(u, { headers: { Upgrade: "websocket" } }); return r.webSocket; }))(url); if (!ws) return "no_ws";
-      ws.accept && ws.accept(); this.ws = ws; this.wsSyms = syms; this.wsOpen = now; this.wsLast = 0; this.m("wsOpens", (+this.m("wsOpens") || 0) + 1);
-      ws.addEventListener("message", ev => { try { const j = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data)), d = j.data || j; if (d && d.s) this.onQuote(d.s, +d.b, +d.a, Date.now()); } catch (e) {} });
+      ws.accept && ws.accept(); this.ws = ws; this.wsSyms = syms; this.wsSet = new Set(syms.split("/")); this.wsOpen = now; this.wsLast = 0; this.m("wsOpens", (+this.m("wsOpens") || 0) + 1);
+      ws.addEventListener("message", ev => { try { const t = Date.now(); this.bill(1 / 20, t); this.wsLast = t; this.wsMsgs = (this.wsMsgs || 0) + 1; const j = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data)), A = Array.isArray(j) ? j : (Array.isArray(j.data) ? j.data : [j.data || j]);
+        A.forEach(d => { if (d && d.s && this.wsSet && this.wsSet.has(String(d.s).toLowerCase())) { const px = +(d.c != null ? d.c : d.b); this.onQuote(d.s, d.b != null ? +d.b : px, d.a != null ? +d.a : px, t, 1); } });
+        if (!this.budget().stream) { try { ws.close(1000, "daily budget"); } catch (e) {} if (this.ws === ws) this.ws = null; } } catch (e) {} });
       ws.addEventListener("close", () => { if (this.ws === ws) this.ws = null; }); ws.addEventListener("error", () => { if (this.ws === ws) this.ws = null; });
       return "opened"; } catch (e) { this.ws = null; return "error"; } }
   closeRec(p, px, why, now) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px, why, by: p.by, ts: now, net: +(p.side * (px - p.entry) * p.qty - (p.fee || 0.2) / 100 * p.entry * p.qty).toFixed(2), src: "server", origin: p.src || "phone" };
@@ -212,15 +223,15 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   }
 
   async alarm() {
-    const now = Date.now(); if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
+    const now = Date.now(); this.bill(1, now); if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
     try { await this.ensureStream(now); } catch (e) {}
     try { await this.tick(now); } catch (e) {}
     if (now - (+this.m("lastDrive") || 0) >= DRIVE_MS) { this.m("lastDrive", now); try { await this.drive(now); } catch (e) {} }
-    if (this.allPos().length || this.m("plan")) await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
+    if (this.allPos().length || this.m("plan")) await this.ctx.storage.setAlarm(Date.now() + (this.budget().slow ? 30000 : TICK_MS));
   }
 
   async fetch(request) {
-    const url = new URL(request.url), now = Date.now();
+    const url = new URL(request.url), now = Date.now(); this.bill(1, now);
     if (request.method === "POST" && url.pathname.endsWith("/sync")) { let b = {}; try { b = await request.json(); } catch (e) {} return Response.json(await this.sync(b, now)); }
     if (url.pathname.endsWith("/state")) return Response.json(this.state(now));
     if (request.method === "POST" && url.pathname.endsWith("/viz")) { let b = null; try { b = await request.json(); } catch (e) {} return Response.json(this.vizPut(b, now)); }

@@ -81,16 +81,24 @@ const E8 = new QVEngine(ctxOf(), {}); const t8 = 1796300000000;
 await E8.sync({ positions: [{ id: "b", book: "strict", tk: "BTC-USD", side: 1, qty: 0.01, entry: 100000, stop: 98000 }, { id: "s", book: "open", tk: "SOL-USD", side: -1, qty: 6, entry: 150, sp: 2, stop: 153 }, { id: "a", book: "strict", tk: "AAPL", side: 1, qty: 3, entry: 200, stop: 196 }] }, t8);
 let openedUrl = ""; class FakeWS extends EventTarget { accept() {} close() {} send() {} }; const fws = new FakeWS();
 let st8 = await E8.ensureStream(t8, async (u) => { openedUrl = u; return fws; });
-T("stream opened for the crypto positions only: " + openedUrl.split("streams=")[1], st8 === "opened" && /btcusdt@bookTicker/.test(openedUrl) && /solusdt@bookTicker/.test(openedUrl) && !/aapl/i.test(openedUrl));
-const msg = (s, b, a) => fws.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify({ stream: s.toLowerCase() + "@bookTicker", data: { s, b: String(b), a: String(a) } }) }));
+T("one all-market stream (!miniTicker@arr, 1 message/s) for the crypto positions", st8 === "opened" && /!miniTicker@arr/.test(openedUrl) && E8.wsSet.has("btcusdt") && E8.wsSet.has("solusdt") && !E8.wsSet.has("aaplusdt"));
+const msg = (s, b, a) => fws.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify([{ e: "24hrMiniTicker", s: "XRPUSDT", c: "0.5" }, { e: "24hrMiniTicker", s, c: String(s === "SOLUSDT" ? a : b) }]) }));
 msg("BTCUSDT", 99000, 99001); let s8 = E8.state(); T("BTC bid 99 000 above the stop → still open", s8.positions.some(p => p.id === "b"));
-msg("BTCUSDT", 97990, 98010); s8 = E8.state(); T("BTC bid 97 990 ≤ stop 98 000 → closed on that message, at the stop (long uses the bid)", !s8.positions.some(p => p.id === "b") && s8.closes.some(c => c.id === "b" && c.px === 98000 && c.why === "stop"));
-msg("SOLUSDT", 152.9, 153.05); s8 = E8.state(); T("SOL short: ask 153.05 ≥ stop 153 → closed (short uses the ask)", s8.closes.some(c => c.id === "s" && c.why === "stop"));
+msg("BTCUSDT", 97990, 98010); s8 = E8.state(); T("BTC 97 990 ≤ stop 98 000 → closed on that message, at the stop", !s8.positions.some(p => p.id === "b") && s8.closes.some(c => c.id === "b" && c.px === 98000 && c.why === "stop"));
+msg("SOLUSDT", 152.9, 153.05); s8 = E8.state(); T("SOL short: 153.05 ≥ stop 153 → closed", s8.closes.some(c => c.id === "s" && c.why === "stop"));
 T("stream counters in the state", s8.stream.msgs === 3 && s8.stream.closes === 2);
 let polled = []; const f8 = async (u) => { polled.push(String(u)); if (String(u).includes("spark")) return new Response(JSON.stringify({ spark: { result: [{ symbol: "AAPL", response: [{ meta: { regularMarketPrice: 195, regularMarketTime: (t8 + 4000) / 1000 } }] }] } })); return new Response("{}", { status: 404 }); };
 await E8.sync({ positions: [{ id: "a", book: "strict", tk: "AAPL", side: 1, qty: 3, entry: 200, stop: 196 }, { id: "e", book: "strict", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, stop: 2950 }] }, t8 + 1000);
 E8.wsLast = t8 + 4000; r = await E8.tick(t8 + 5000, f8);
 T("poll: AAPL from one batched Yahoo call, closed at 196; ETH not polled while the stream lives", polled.length === 1 && polled[0].includes("spark") && r.n === 1 && !polled.some(u => u.includes("binance")));
+// 8b) daily budget (Free plan 100 000 DO requests; WebSocket messages 20:1)
+const E8b = new QVEngine(ctxOf(), { DO_DAY_BUDGET: 1000 }); const t8b = 1796350000000;
+await E8b.sync({ positions: [{ id: "x", book: "strict", tk: "BTC-USD", side: 1, qty: 0.01, entry: 100000, stop: 98000 }] }, t8b);
+const fws2 = new FakeWS(); T("stream opens under the budget", (await E8b.ensureStream(t8b, async () => fws2)) === "opened");
+for (let k = 0; k < 17100; k++) fws2.dispatchEvent(Object.assign(new Event("message"), { data: "[]" }));
+T("855 units used (17 100 messages / 20) → stream closed, stops fall back to polling", E8b.ws === null && E8b.budget().n >= 850 && (await E8b.ensureStream(t8b + 1000, async () => fws2)) === "budget");
+E8b.bill(150, Date.now()); T("≥95 % → slow alarm flag", E8b.budget().slow === true);
+E8b.bill(1, Date.now() + 864e5); T("new UTC day → counter starts again", E8b.budget().n <= 1 && E8b.budget().stream);
 // 9) viz: phone snapshot + per-minute series, 3 days kept
 const E9 = new QVEngine(ctxOf(), {}); const t9 = 1796400000000;
 T("viz: refuses non-object", E9.vizPut(null, t9).ok === false);
