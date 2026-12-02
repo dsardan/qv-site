@@ -10,6 +10,7 @@ export const ENGINE_VERSION = "1.2";
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
 // reconnects the stream, polls stocks, REST fallback for crypto when the stream is down; entries toward the goal every 30 s.
+const PAUSE_UNTIL = Date.UTC(2026, 11, 3, 0, 5);   // 03.12 02:05 Israel time
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
@@ -223,7 +224,8 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   }
 
   async alarm() {
-    const now = Date.now(); this.bill(1, now); if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
+    const now = Date.now(); this.bill(1, now); if (!globalThis.__QV_NO_PAUSE && now < PAUSE_UNTIL) return;   // paused: no new alarm until the phone syncs after the pause
+    if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
     try { await this.ensureStream(now); } catch (e) {}
     try { await this.tick(now); } catch (e) {}
     if (now - (+this.m("lastDrive") || 0) >= DRIVE_MS) { this.m("lastDrive", now); try { await this.drive(now); } catch (e) {} }
@@ -252,6 +254,9 @@ export class QVUsers {
 const cors = (r) => { const h = new Headers(r.headers); h.set("Access-Control-Allow-Origin", "*"); h.set("Access-Control-Allow-Headers", "content-type,x-qv-token"); h.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS"); h.set("Cache-Control", "no-store"); return new Response(r.body, { status: r.status, headers: h }); };
 
 export async function handleEngine(request, env, url) {
+  /* owner 2.12 12:30 «Останови пока не войдем в лимит»: the engine is paused until the Free-plan day resets (00:00 UTC) + 5 min.
+     No Durable Object is touched while paused (every DO call would be a billable request); the phone holds its own stops. */
+  if (!globalThis.__QV_NO_PAUSE && Date.now() < PAUSE_UNTIL) return new Response(JSON.stringify({ ok: false, error: "paused", until: new Date(PAUSE_UNTIL).toISOString(), why: "Cloudflare Free plan: daily Durable Objects limit" }), { status: 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "Retry-After": String(Math.ceil((PAUSE_UNTIL - Date.now()) / 1000)) } });
   if (request.method === "OPTIONS") return cors(new Response(null, { status: 204 }));
   if (url.pathname.endsWith("/health")) return cors(Response.json({ ok: true, v: ENGINE_VERSION, bound: !!(env && env.QV_ENGINE) }));
   if (!env || !env.QV_ENGINE || !env.QV_USERS) return cors(Response.json({ ok: false, why: "engine not bound" }, { status: 503 }));

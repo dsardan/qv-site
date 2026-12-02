@@ -1,3 +1,4 @@
+globalThis.__QV_NO_PAUSE = 1;   // tests run the engine as if not paused
 // node --experimental-sqlite test-engine.mjs — server engine 1.0 offline tests (SQLite via node:sqlite, prices stubbed)
 import fs from "node:fs"; import { DatabaseSync } from "node:sqlite";
 import { step, cleanPos, prices, QVEngine, QVUsers, handleEngine } from "./engine.js";
