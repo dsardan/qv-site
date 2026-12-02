@@ -1,7 +1,7 @@
 globalThis.__QV_NO_PAUSE = 1;   // tests run the engine as if not paused
 // node --experimental-sqlite test-engine.mjs — server engine 1.0 offline tests (SQLite via node:sqlite, prices stubbed)
 import fs from "node:fs"; import { DatabaseSync } from "node:sqlite";
-import { step, cleanPos, prices, QVEngine, QVUsers, handleEngine } from "./engine.js";
+import { step, cleanPos, prices, QVEngine, QVUsers, handleEngine, seatsApi, seatsReset } from "./engine.js";
 let ok = 0, bad = 0; const T = (n, c) => { c ? ok++ : (bad++, console.log("FAIL", n)); };
 const ctxOf = () => { const db = new DatabaseSync(":memory:"); let alarm = null;
   return { storage: { sql: { exec: (q, ...a) => { const st = db.prepare(q); if (/^\s*(SELECT)/i.test(q)) { const rows = st.all(...a); return { toArray: () => rows }; } st.run(...a); return { toArray: () => [] }; } },
@@ -47,13 +47,35 @@ const env = { QV_ENGINE: stubNS(QVEngine), QV_USERS: stubNS(QVUsers) }; const to
 let res = await handleEngine(new Request("https://engine.x/engine/state"), env, new URL("https://engine.x/engine/state")); T("no token → 401", res.status === 401);
 res = await handleEngine(new Request("https://engine.x/engine/sync", { method: "POST", headers: { "x-qv-token": tok }, body: JSON.stringify({ positions: [{ tk: "NVDA", side: 1, qty: 2, entry: 180, stop: 176 }] }) }), env, new URL("https://engine.x/engine/sync"));
 const js = await res.json(); T("sync with token → stored, CORS", res.status === 200 && js.positions.length === 1 && res.headers.get("access-control-allow-origin") === "*");
-// 6b) audit 2.12: the registry is asked once per isolate for an accepted token, every time for a refused one
-{ let regCalls = 0; const NS = stubNS(QVUsers), env2 = { QV_ENGINE: stubNS(QVEngine), QV_USERS: { idFromName: NS.idFromName, get: (id) => { const o = NS.get(id); return { fetch: (rq) => { regCalls++; return o.fetch(rq); } }; } } };
-  const call = (t) => handleEngine(new Request("https://engine.x/engine/state", { headers: { "x-qv-token": t } }), env2, new URL("https://engine.x/engine/state"));
-  const t1 = "f".repeat(31) + "1"; await call(t1); const c1 = regCalls; await call(t1); await call(t1); T("accepted token: registry asked once, then remembered", c1 === 1 && regCalls === 1);
-  for (let i = 2; i <= 5; i++) await call("f".repeat(31) + i); const c5 = regCalls; const r6 = await call("e".repeat(32)), r6b = await call("e".repeat(32));
-  T("6th token refused (403) and never remembered", c5 === 5 && r6.status === 403 && r6b.status === 403 && regCalls === 7); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.3");
+// 6b) engine 1.4 (audit 2.12): seats are an allow-list in KV, read in the Worker before any Durable Object
+{ const kvOf = (init) => { const m = new Map(Object.entries(init || {})); return { m, gets: 0, puts: 0, async get(k) { this.gets++; return m.has(k) ? m.get(k) : null; }, async put(k, v) { this.puts++; m.set(k, v); } }; };
+  const counted = (cls) => { const NS = stubNS(cls); let n = 0; return { ns: { idFromName: NS.idFromName, get: (id) => { const o = NS.get(id); return { fetch: (rq) => { n++; return o.fetch(rq); } }; } }, n: () => n }; };
+  const call = (env, t, own) => handleEngine(new Request("https://engine.x/engine/state", { headers: Object.assign({ "x-qv-token": t }, own ? { authorization: "Bearer " + own } : {}) }), env, new URL("https://engine.x/engine/state"));
+  const A = "a".repeat(32), B = "b".repeat(32), ADMIN = "owner-key-123";
+  // the phone that already used the server keeps its seat (taken over from the old registry, once)
+  seatsReset(); let U = counted(QVUsers), E = counted(QVEngine), kv = kvOf(), env2 = { QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: kv, ADMIN_KEY: ADMIN };
+  await U.ns.get("registry").fetch(new Request("https://u/?t=" + A)); const u0 = U.n();
+  let r1 = await call(env2, A), r2 = await call(env2, A), r3 = await call(env2, A);
+  T("existing phone keeps its seat: registry read once for the take-over, then never", r1.status === 200 && r3.status === 200 && U.n() - u0 === 1 && JSON.parse(kv.m.get("engine:seats")).t[A].by === "registry" && kv.puts === 1);
+  // an unknown token is refused in the Worker: no Durable Object request at all
+  const e0 = E.n(), u1 = U.n(); const rb = await call(env2, B), jb = await rb.json();
+  T("unknown token → 403 «seat», no Durable Object touched (was: a registry request for every stranger)", rb.status === 403 && jb.why === "seat" && E.n() === e0 && U.n() === u1);
+  const rw = await call(env2, B, "wrong-key"); T("wrong owner key → still refused", rw.status === 403 && !JSON.parse(kv.m.get("engine:seats")).t[B]);
+  const ro = await call(env2, B, ADMIN); T("unknown token + the owner's key → takes a free seat and is served", ro.status === 200 && JSON.parse(kv.m.get("engine:seats")).t[B].by === "owner" && (await call(env2, B)).status === 200);
+  for (let i = 0; i < 3; i++) await call(env2, "c".repeat(31) + i, ADMIN); const rf = await call(env2, "d".repeat(32), ADMIN), jf = await rf.json();
+  T("five seats taken → a sixth is refused even with the owner's key", rf.status === 403 && /all seats/.test(jf.hint) && Object.keys(JSON.parse(kv.m.get("engine:seats")).t).length === 5);
+  // owner API
+  const api = (m, q, key) => seatsApi(new Request("https://x/api/engine/seats" + (q || ""), { method: m, headers: key ? { authorization: "Bearer " + key } : {} }), env2, new URL("https://x/api/engine/seats" + (q || "")));
+  const a0 = await api("GET", "", null), a1 = await api("GET", "", ADMIN), j1 = await a1.json();
+  T("seats API: no key → 401; owner sees 5 seats, tokens cut to 8 characters", a0.status === 401 && j1.seats.length === 5 && j1.seats.every(x => x.t.length === 8) && !JSON.stringify(j1).includes(A));
+  const d1 = await api("DELETE", "?t=bbbbbbbb", ADMIN), jd = await d1.json(); T("seats API: the owner frees a seat; that token is refused afterwards", jd.ok && jd.left === 4 && (await call(env2, B)).status === 403);
+  // the token of the viz configuration gets a seat at the take-over; KV down → the old path, nobody locked out
+  seatsReset(); kv = kvOf({ "viz:cfg": JSON.stringify({ emails: [], token: "e".repeat(32) }) }); U = counted(QVUsers); E = counted(QVEngine); env2 = { QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: kv, ADMIN_KEY: ADMIN };
+  T("take-over also seats the token of the viz configuration", (await call(env2, "e".repeat(32))).status === 200 && JSON.parse(kv.m.get("engine:seats")).t["e".repeat(32)].by === "viz");
+  seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
+  T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
+  seatsReset(); }
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.4");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [

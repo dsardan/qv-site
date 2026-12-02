@@ -4,7 +4,7 @@ const calls=[]; globalThis.fetch=async(u,init)=>{ calls.push({u:String(u&&u.url|
 const R=(path,opt)=>w.fetch(new Request("https://relay.test"+path,opt));
 let ok=0,bad=0; const T=(n,c)=>{ c?ok++:(bad++,console.log("FAIL",n)); };
 let r=await R("/?url="+encodeURIComponent("https://data-api.binance.vision/api/v3/ticker/24hr?symbol=BTCUSDT"));
-T("binance allowed",r.status===200); T("no-store",r.headers.get("cache-control")==="no-store"); T("no cacheEverything",!calls.at(-1).init.cf.cacheEverything); T("cors",r.headers.get("access-control-allow-origin")==="*"); T("cookie stripped",!r.headers.get("set-cookie")); T("version header",r.headers.get("x-qv-relay")==="2.5");
+T("binance allowed",r.status===200); T("no-store",r.headers.get("cache-control")==="no-store"); T("no cacheEverything",!calls.at(-1).init.cf.cacheEverything); T("cors",r.headers.get("access-control-allow-origin")==="*"); T("cookie stripped",!r.headers.get("set-cookie")); T("version header",r.headers.get("x-qv-relay")==="2.6");
 r=await R("/?url="+encodeURIComponent("https://query1.finance.yahoo.com/v8/finance/chart/AAPL")); T("yahoo cached 15s",calls.at(-1).init.cf.cacheTtl===15&&calls.at(-1).init.cf.cacheEverything);
 r=await R("/?url="+encodeURIComponent("https://evil.example.com/x")); T("deny host",r.status===403);
 r=await R("/?url="+encodeURIComponent("http://api.binance.com/x")); T("https only",r.status===400);
@@ -15,7 +15,7 @@ r=await R("/?url="+encodeURIComponent("https://finnhub.io/api/v1/x"),{headers:{a
 r=await R("/?url="+encodeURIComponent("https://backend.simfin.com/api/v3/companies/find?ticker=AAPL"),{headers:{authorization:"api-key free"}}); T("simfin allowed + auth forwarded",r.status===200&&calls.at(-1).init.headers.Authorization==="api-key free");
 for(const h of ["www.reddit.com","api.stocktwits.com","maya.tase.co.il"]){ r=await R("/?url="+encodeURIComponent("https://"+h+"/x")); T("allowed "+h,r.status===200&&!calls.at(-1).init.headers.Authorization); }
 r=await R("/",{method:"OPTIONS"}); T("preflight allows Authorization",/authorization/.test(r.headers.get("access-control-allow-headers")));
-r=await R("/health"); const j=await r.json(); T("health",j.ok&&j.v==="2.5");
+r=await R("/health"); const j=await r.json(); T("health",j.ok&&j.v==="2.6");
 r=await R("/ws/binance"); T("ws needs upgrade",r.status===426);
 r=await R("/ws/binance",{headers:{Upgrade:"websocket"}}); T("ws proxied",calls.at(-1).u==="https://data-stream.binance.vision/ws");
 r=await R("/",{method:"OPTIONS"}); T("options",r.status===204);
@@ -24,7 +24,7 @@ r=await R("/"); T("missing url",r.status===400);
 const env={ASSETS:{fetch:async(rq)=>new Response("ASSET:"+new URL(rq.url).pathname)}};
 const RS=(base,path,opt)=>w.fetch(new Request(base+path,opt),env);
 r=await RS("https://futuretrainingnow.com","/"); T("site root -> assets",(await r.text())==="ASSET:/");
-r=await RS("https://futuretrainingnow.com","/?url="+encodeURIComponent("https://api.binance.com/api/v3/ping")); T("relay call on main host still relays",r.headers.get("x-qv-relay")==="2.5");
+r=await RS("https://futuretrainingnow.com","/?url="+encodeURIComponent("https://api.binance.com/api/v3/ping")); T("relay call on main host still relays",r.headers.get("x-qv-relay")==="2.6");
 r=await RS("https://relay.futuretrainingnow.com","/"); T("relay host root = relay (400 missing url)",r.status===400);
 r=await RS("https://futuretrainingnow.com","/health"); T("health on main host",(await r.json()).ok===true);
 r=await RS("https://futuretrainingnow.com","/ws/binance"); T("ws route on main host = relay",r.status===426);
@@ -71,4 +71,15 @@ r=await RE("/app/",{headers:{cookie:c2}}); T("(cache) still works",r.status===20
 r=await RE("/api/invite",{method:"POST",headers:AD,body:JSON.stringify({days:9999,max:9999})}); const i3=await r.json(); T("limits clamped",i3.max===100&&i3.exp-Date.now()<=366*86400e3);
 r=await RE("/",{}); T("landing stays public",(await r.text())==="ASSET:/");
 r=await RE("/privacy/"); T("privacy public",r.status===200);
+// 2.6 (audit 2.12): a redirect that ends on another site is not passed on; same site and allowed hosts are; only GET / HEAD / POST
+{ const f0=globalThis.fetch, fin=(u)=>{ globalThis.fetch=async()=>{ const x=new Response("SECRET",{status:200}); Object.defineProperty(x,"url",{value:u}); return x; }; };
+  const Y="/?url="+encodeURIComponent("https://query1.finance.yahoo.com/v8/finance/chart/AAPL");
+  fin("https://evil.example.com/steal"); r=await R(Y); T("redirect to another site → 502, body not passed on",r.status===502&&!(await r.text()).includes("SECRET"));
+  fin("http://consent.yahoo.com/x"); r=await R(Y); T("redirect to plain http → 502",r.status===502);
+  fin("https://consent.yahoo.com/collect"); r=await R(Y); T("redirect inside the same site → passed on",r.status===200&&(await r.text())==="SECRET");
+  fin("https://api.binance.com/api/v3/time"); r=await R(Y); T("redirect to another allowed host → passed on",r.status===200);
+  fin("https://query1.finance.yahoo.com/v8/finance/chart/AAPL"); r=await R(Y); T("no redirect → passed on",r.status===200);
+  globalThis.fetch=f0; const n0=calls.length; r=await R(Y,{method:"PUT",body:"x"}); T("PUT → 405, nothing sent upstream",r.status===405&&calls.length===n0);
+  r=await R(Y,{method:"DELETE"}); T("DELETE → 405",r.status===405);
+  r=await R("/health"); T("health says 2.6",(await r.json()).v==="2.6"); }
 console.log("relay tests",ok,"ok",bad,"fail"); process.exit(bad?1:0);

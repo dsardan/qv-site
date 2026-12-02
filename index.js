@@ -19,7 +19,7 @@ import { inviteApi, joinPage, hasAccess, closedPage } from "./invite.js";
 //   • per-host cache TTL (quotes must not be cached for a minute) and per-host headers.
 // Usage:  GET  https://<relay>/?url=<encoded https url>      GET /health      WS /ws/binance
 
-const VERSION = "2.5";   // 2.5: upstream timeout 8 s → 5 s (the app waits 9.5 s, so the relay answers 502 first instead of the app hanging up); 2.4: + reddit/stocktwits/simfin/maya hosts the app already calls (were 403), explicit Authorization in CORS preflight
+const VERSION = "2.6";   // 2.6: a redirect to another site is not passed on; only GET / HEAD / POST; engine seats API. 2.5: upstream timeout 8 s → 5 s (the app waits 9.5 s, so the relay answers 502 first instead of the app hanging up); 2.4: + reddit/stocktwits/simfin/maya hosts the app already calls (were 403), explicit Authorization in CORS preflight
 //   // 2.2: invitation-only /app/ + owner invite API   // 2.1: also serves the static site (./site) on non-relay hosts
 
 // host → policy.  ttl: edge cache seconds (0 = never cache).  ref: Referer to send.  auth: forward Authorization.
@@ -74,7 +74,7 @@ function withCors(body, init) {
   return new Response(body, { ...(init || {}), headers: h });
 }
 
-import { handleEngine } from "./engine.js";
+import { handleEngine, seatsApi } from "./engine.js";
 import { vizApi, vizSite } from "./viz.js";
 export { QVEngine, QVUsers } from "./engine.js";
 export default {
@@ -85,6 +85,7 @@ export default {
     //   relay.<domain>, any ?url= call and the /ws/* routes stay relay-only; everything else is a static file.
     // Invitation-only web app: /api/* (owner), /join/<id> (invitee), /app/* gated by a signed session cookie.
     if (url.hostname.startsWith("engine.") || url.pathname.startsWith("/engine/")) return handleEngine(request, env, url);   // server engine (stops) 1.0
+    if (url.pathname.startsWith("/api/engine/")) return seatsApi(request, env, url);                                        // engine seats (owner key)
     if (url.pathname.startsWith("/api/viz/")) return vizApi(request, env, url);                                              // viz allow-list (owner key)
     if (url.hostname.startsWith("viz.") || url.pathname === "/viz" || url.pathname.startsWith("/viz/")) return vizSite(request, env, url);   // visualisation site (Access + allow-list)
     if (url.pathname.startsWith("/api/")) return inviteApi(request, env, url);
@@ -143,6 +144,7 @@ export default {
     if (pol.ref) headers["Referer"] = pol.ref;
     if (pol.auth) { const a = request.headers.get("authorization"); if (a) headers["Authorization"] = a; }   // only for hosts that need a token
 
+    if (!/^(GET|HEAD|POST)$/.test(request.method)) return withCors("method not allowed", { status: 405 });   // 2.6: the app only reads (GET) and posts queries
     const init = {
       method: request.method,
       headers,
@@ -165,6 +167,16 @@ export default {
       return withCors("upstream failed: " + (e && e.name === "TimeoutError" ? "timeout" : String(e)),
         { status: 502 });
     }
+
+    // 2.6 (audit 2.12): the fetch follows redirects. An allowed host that redirects to ANOTHER site would turn the relay into a proxy for any address.
+    // The final address must be an allowed host or the same site as the requested one (same last two labels); otherwise nothing is passed on.
+    try {
+      const fin = res.url ? new URL(res.url) : null;
+      if (fin && fin.hostname !== t.hostname && !POLICY[fin.hostname]) {
+        const site = (hst) => hst.replace(/\.$/, "").split(".").slice(-2).join(".");
+        if (fin.protocol !== "https:" || site(fin.hostname) !== site(t.hostname)) return withCors("redirected to a host that is not allowed: " + fin.hostname, { status: 502 });
+      }
+    } catch (e) {}
 
     const h = new Headers(res.headers);
     h.delete("set-cookie");

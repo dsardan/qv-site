@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.3";
+export const ENGINE_VERSION = "1.4";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -13,7 +13,6 @@ export const ENGINE_VERSION = "1.3";
 const PAUSE_UNTIL = Date.UTC(2026, 11, 3, 0, 5);   // 03.12 02:05 Israel time
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
-const KNOWN = new Set();   // tokens accepted by the registry, per isolate (never more than MAX_USERS can be accepted)
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
 // opens positions toward the owner's window goal from the last candidate lists the phone sent (his scanners: grade A first, then B;
 // crypto analysis that passed its threshold), only in the direction of the day (rising → long, falling → short), stop ≤ 4 %;
@@ -246,13 +245,53 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
 // --- user registry: at most 5 tokens (first come; the owner first)
 export class QVUsers {
   constructor(ctx, env) { this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql; this.sql.exec("CREATE TABLE IF NOT EXISTS u (t TEXT PRIMARY KEY, ts INTEGER)"); }
-  async fetch(request) { const t = new URL(request.url).searchParams.get("t") || "";
+  async fetch(request) { const q = new URL(request.url).searchParams; if (q.get("list") === "1") return Response.json({ ok: true, seats: this.sql.exec("SELECT t,ts FROM u ORDER BY ts").toArray() });   // 1.4: read once by the seats migration
+    const t = q.get("t") || "";
     if (this.sql.exec("SELECT t FROM u WHERE t=?", t).toArray().length) return Response.json({ ok: true });
     const n = this.sql.exec("SELECT COUNT(*) AS c FROM u").toArray()[0].c; if (n >= MAX_USERS) return Response.json({ ok: false, why: "full" }, { status: 403 });
     this.sql.exec("INSERT INTO u (t,ts) VALUES (?,?)", t, Date.now()); return Response.json({ ok: true, n: n + 1 }); }
 }
 
-const cors = (r) => { const h = new Headers(r.headers); h.set("Access-Control-Allow-Origin", "*"); h.set("Access-Control-Allow-Headers", "content-type,x-qv-token"); h.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS"); h.set("Cache-Control", "no-store"); return new Response(r.body, { status: r.status, headers: h }); };
+const cors = (r) => { const h = new Headers(r.headers); h.set("Access-Control-Allow-Origin", "*"); h.set("Access-Control-Allow-Headers", "content-type,x-qv-token,authorization"); h.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS"); h.set("Cache-Control", "no-store"); return new Response(r.body, { status: r.status, headers: h }); };
+
+/* ---- seats (engine 1.4, audit 2.12.2026, both reviewers) ----
+   Before: any 32-hex token was registered by the QVUsers Durable Object — first come, 5 seats, for ever; every call asked that object, and a refused
+   token still cost a Durable Object request, so anyone could spend the account's daily limit. Now the seats are an allow-list in KV («engine:seats»),
+   read in the Worker (cached 60 s per isolate) BEFORE any Durable Object is touched:
+     known token                         → served
+     unknown token + the owner's key     → takes a free seat (the owner's phone does this by itself when it is refused)
+     unknown token                       → 403 «seat», no Durable Object request
+   The list is built once from the old registry (and the token of the viz configuration), so the phones that already use the server keep working.
+   Owner API (ADMIN_KEY): GET /api/engine/seats · DELETE /api/engine/seats?t=<first 8 characters>. */
+const SEATS_KEY = "engine:seats", SEATS_TTL = 60000; let seatsCache = null;
+const eqStr = (a, b) => { a = String(a || ""); b = String(b || ""); if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
+const isOwner = (request, env) => { const m = /^Bearer (.+)$/.exec(request.headers.get("authorization") || ""); return !!(env && env.ADMIN_KEY && m && eqStr(m[1], env.ADMIN_KEY)); };
+export function seatsReset() { seatsCache = null; }
+async function seatsLoad(env, now) {
+  if (seatsCache && now - seatsCache.at < SEATS_TTL) return seatsCache.o;
+  let o = null; try { const r = env.INVITES && await env.INVITES.get(SEATS_KEY); o = r ? JSON.parse(r) : null; } catch (e) { o = null; }
+  if (!o || typeof o.t !== "object") {   // first call after 1.4: take over the seats of the old registry (one Durable Object request, once)
+    o = { v: 1, t: {}, from: "migration", at: now };
+    try { const r = await env.QV_USERS.get(env.QV_USERS.idFromName("registry")).fetch("https://u/?list=1"); const j = await r.json(); (j.seats || []).slice(0, MAX_USERS).forEach(x => { if (TOKEN.test(x.t)) o.t[x.t] = { ts: x.ts || now, by: "registry" }; }); } catch (e) { return null; }   // registry unreachable → the caller falls back to it for this request
+    try { const c = env.INVITES && await env.INVITES.get("viz:cfg"); const k = c && JSON.parse(c).token; if (k && TOKEN.test(k) && !o.t[k] && Object.keys(o.t).length < MAX_USERS) o.t[k] = { ts: now, by: "viz" }; } catch (e) {}
+    try { if (env.INVITES) await env.INVITES.put(SEATS_KEY, JSON.stringify(o)); else return null; } catch (e) { return null; }
+  }
+  seatsCache = { o, at: now }; return o;
+}
+async function seatAdd(env, t, now, by) { let o = null; try { const r = await env.INVITES.get(SEATS_KEY); o = r ? JSON.parse(r) : null; } catch (e) {} if (!o || typeof o.t !== "object") o = { v: 1, t: {} };
+  if (o.t[t]) return true; if (Object.keys(o.t).length >= MAX_USERS) return false; o.t[t] = { ts: now, by }; await env.INVITES.put(SEATS_KEY, JSON.stringify(o)); seatsCache = { o, at: now }; return true; }
+export async function seatsApi(request, env, url) {
+  const H = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "content-type,authorization", "Access-Control-Allow-Methods": "GET,DELETE,OPTIONS", "Cache-Control": "no-store" };
+  const J = (o, st) => new Response(JSON.stringify(o), { status: st || 200, headers: Object.assign({ "content-type": "application/json" }, H) });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: H });
+  if (!env || !env.ADMIN_KEY || !env.INVITES) return J({ ok: false, error: "not_configured" }, 503);
+  if (!isOwner(request, env)) { await new Promise(r => setTimeout(r, 400)); return J({ ok: false, error: "owner_key" }, 401); }
+  let o = null; try { const r = await env.INVITES.get(SEATS_KEY); o = r ? JSON.parse(r) : null; } catch (e) {} if (!o || typeof o.t !== "object") o = { v: 1, t: {} };
+  if (request.method === "DELETE") { const pre = (url.searchParams.get("t") || "").toLowerCase(); if (!/^[a-f0-9]{8,32}$/.test(pre)) return J({ ok: false, error: "t" }, 400);
+    const hit = Object.keys(o.t).filter(k => k.startsWith(pre)); if (hit.length !== 1) return J({ ok: false, error: hit.length ? "ambiguous" : "not_found" }, 404);
+    delete o.t[hit[0]]; await env.INVITES.put(SEATS_KEY, JSON.stringify(o)); seatsCache = null; return J({ ok: true, removed: hit[0].slice(0, 8), left: Object.keys(o.t).length }); }
+  return J({ ok: true, max: MAX_USERS, seats: Object.keys(o.t).map(k => ({ t: k.slice(0, 8), since: o.t[k].ts, by: o.t[k].by })) });
+}
 
 export async function handleEngine(request, env, url) {
   /* owner 2.12 12:30 «Останови пока не войдем в лимит»: the engine is paused until the Free-plan day resets (00:00 UTC) + 5 min.
@@ -262,9 +301,11 @@ export async function handleEngine(request, env, url) {
   if (url.pathname.endsWith("/health")) return cors(Response.json({ ok: true, v: ENGINE_VERSION, bound: !!(env && env.QV_ENGINE) }));
   if (!env || !env.QV_ENGINE || !env.QV_USERS) return cors(Response.json({ ok: false, why: "engine not bound" }, { status: 503 }));
   const t = (request.headers.get("x-qv-token") || "").toLowerCase(); if (!TOKEN.test(t)) return cors(Response.json({ ok: false, why: "token" }, { status: 401 }));
-  /* audit 2.12: the registry is a Durable Object — asking it on every call doubled the DO requests of the phone (/sync every 30 s + /viz every 15 s
-     = 8 640 extra requests a day, not seen by the engine's own budget guard). An accepted token is remembered for the life of this Worker isolate. */
-  if (!KNOWN.has(t)) { const reg = await env.QV_USERS.get(env.QV_USERS.idFromName("registry")).fetch("https://u/?t=" + t); if (!reg.ok) return cors(reg); if (KNOWN.size < 64) KNOWN.add(t); }
+  /* 1.4: seats are an allow-list read in the Worker — an unknown token is refused here and costs no Durable Object request. */
+  const S = await seatsLoad(env, Date.now());
+  if (S) { if (!S.t[t]) { let took = false; if (isOwner(request, env)) { try { took = await seatAdd(env, t, Date.now(), "owner"); } catch (e) { took = false; } }
+      if (!took) return cors(Response.json({ ok: false, why: "seat", hint: Object.keys(S.t).length >= MAX_USERS ? "all seats are taken" : "this phone has no seat: the owner's key gives it one" }, { status: 403 })); } }
+  else { const reg = await env.QV_USERS.get(env.QV_USERS.idFromName("registry")).fetch("https://u/?t=" + t); if (!reg.ok) return cors(reg); }   // KV or the registry did not answer: old path for this request, nobody is locked out
   const stub = env.QV_ENGINE.get(env.QV_ENGINE.idFromName(t));
   return cors(await stub.fetch(new Request("https://e" + url.pathname, request)));
 }
