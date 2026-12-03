@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.8";
+export const ENGINE_VERSION = "1.9";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -50,8 +50,16 @@ export const ENGINE_VERSION = "1.8";
 //  · rotation («close a stalled position in profit»): the age and «no new peak» rules were void for positions that came from the phone (they carried neither
 //    an open time nor a peak time) — such a position could be rotated minutes after it was opened. The open time comes from the id, the peak time is kept
 //    from the moment the server first saw the position and is renewed when the phone reports a new peak.
+// 1.9 (third review, 3.12): 1.8 counted the silence from the first event after a restart. Where the object leaves memory between two ticks (ticks 12 s or
+// 30 s apart with no price stream open) every tick was a «restart» and the phone was never away: no take-over, no trading toward the goal. Now the last
+// sync itself is kept current on disk — a sync is written at once when the copy on disk is a minute or more behind it — and an instance that has not seen
+// a sync itself adds that minute to the 3 minutes. Rows stored by 1.7 get their open time from the id when they are read; a close record carries the open
+// time, so a position the phone adds to before it hears of the server's close is not created again beside its close.
+// The reference of a take-over (aw, opk) is now ON DISK, written at the take-over and with every step, removed by the next sync: where the object leaves
+// memory between ticks a reference kept in memory was new at every tick and the stop never moved. It is set only at a take-over, from the peak of that
+// moment, so nothing earlier can be credited (the fault of the first 1.7 was a reference kept from the last sync).
 const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
-const HB_MS = 60000, OWN_PK_MS = 60000, OWN_GONE_MS = 45000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
+const HB_MS = 60000, SYNC_LAG_MS = 60000, OWN_PK_MS = 60000, OWN_GONE_MS = 45000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
 const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss]);
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
@@ -161,7 +169,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   m(k, v) { if (v === undefined) { const r = this.sql.exec("SELECT v FROM meta WHERE k=?", k).toArray()[0]; return r ? r.v : null; } this.x(UPSERT, k, String(v)); }
   allPos() { return this.sql.exec("SELECT j FROM pos").toArray().map(r => JSON.parse(r.j)); }           // straight from the table (tests, diagnostics)
   cached() { if (!this.cache) { this.saved = new Map(); this.savedCore = new Map(); this.savedStop = new Map();
-      this.cache = this.sql.exec("SELECT id, j FROM pos").toArray().map(r => { const p = JSON.parse(r.j); this.saved.set(p.id, r.j); this.savedCore.set(p.id, coreOf(p)); this.savedStop.set(p.id, p.stop); return p; }); }
+      this.cache = this.sql.exec("SELECT id, j FROM pos").toArray().map(r => { const p = JSON.parse(r.j); if (!(p.openTs > 1e11)) { const m = /\|(\d{12,13})\|/.exec(p.id); if (m) p.openTs = +m[1]; }   /* 1.9: a row stored by 1.7 */ this.saved.set(p.id, r.j); this.savedCore.set(p.id, coreOf(p)); this.savedStop.set(p.id, p.stop); return p; }); }
     return this.cache; }
   save(p) { this.cached(); const j = JSON.stringify(p, noTmp), had = this.saved.has(p.id); p._d = 0; if (had && this.saved.get(p.id) === j) return 0;
     if (had) this.x("UPDATE pos SET j=? WHERE id=?", j, p.id); else this.x("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, j);
@@ -178,14 +186,16 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
 
   // --- 1.6 meters of the UTC day: requests (n), rows written (w), duration in GB-s (g) + the heartbeat; one row «hb», written about once a minute
   load(now) { const d = dayOf(now || Date.now());
-    if (!this.hb) { this.bootAt = now || Date.now(); let o = null; try { o = JSON.parse(this.sql.exec("SELECT v FROM meta WHERE k=?", "hb").toArray()[0].v); } catch (e) { o = null; }
+    if (!this.hb) { let o = null; try { o = JSON.parse(this.sql.exec("SELECT v FROM meta WHERE k=?", "hb").toArray()[0].v); } catch (e) { o = null; }
       if (o && typeof o === "object") this.hb = o;
       else { const g = (k) => { try { const r = this.sql.exec("SELECT v FROM meta WHERE k=?", k).toArray()[0]; return r ? +r.v || 0 : 0; } catch (e) { return 0; } };   // first run after 1.5: its counters are taken over
         this.hb = { d, n: g("bill|" + d), lastSync: g("lastSync"), lastTick: g("lastTick"), lastPrices: g("lastPrices"), ticks: g("ticks"), wsOpens: g("wsOpens"), streamCloses: g("streamCloses") };
         this.hb.w = this.hb.n; this.hb.g = 0; } }
+    if (this.diskSync === undefined) this.diskSync = this.hb.lastSync || 0;                             // 1.9: the last sync as the disk has it
     if (this.hb.d !== d) { this.hb.d = d; this.hb.n = 0; this.hb.w = 0; this.hb.g = 0; this.hb.fin = 0; delete this.hb.err; this.tierSaved = -1; this.wakeAt = 0; }   // 00:00 UTC: Cloudflare's limits start again («wait» stays until the phone syncs)
     return this.hb; }
-  silent(now) { const h = this.hb || this.load(now); return now - Math.max(h.lastSync || 0, this.bootAt || 0); }   // 1.8: how long the phone has been silent AS FAR AS THIS INSTANCE KNOWS (lastSync on disk can be a minute old after a restart)
+  silent(now) { const h = this.hb || this.load(now); return now - (h.lastSync || 0); }
+  away(now) { return this.silent(now) > AWAY_MS + (this.sawSync ? 0 : SYNC_LAG_MS); }                   // 1.9: an instance that has not seen a sync itself knows the last sync from the disk — at most a minute behind
   bill(u, now) { this.load(now); this.hb.n = (this.hb.n || 0) + u; return this.hb.n; }
   dur(now, ms) { this.load(now);                                                                         // an open price stream is billed for every second it is open; without it — the time a request or a tick took
     if (this.ws && this.durT) this.hb.g = (this.hb.g || 0) + Math.max(0, Math.min(now - this.durT, 120000)) / 1000 * GB; else if (ms >= 0) this.hb.g = (this.hb.g || 0) + (ms + 100) / 1000 * GB; this.durT = now; }
@@ -198,7 +208,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
              stream: f < 0.95 && fg < 0.9, slow: f >= 0.85, local, wait: h.wait ? 1 : 0, err: h.err || "", until: local ? Date.parse(h.d + "T00:00:00Z") + 864e5 : 0 }; }
   saveHb(now, force) { const h = this.load(now), B = this.budget(), tier = B.local ? 3 : (!B.stream ? 2 : (B.slow ? 1 : 0));   // the counters survive an eviction: written at every tier change, more often near the limit
     const due = force || tier !== this.tierSaved || now - (this.hbAt || 0) >= HB_MS || now < (this.hbAt || 0) || (B.pct >= 90 && (h.n - (this.savedN || 0) >= B.b * 0.005 || h.w - (this.savedW || 0) >= B.rowsB * 0.005));
-    if (!due) return false; this.rows(1); try { this.sql.exec(UPSERT, "hb", JSON.stringify(h)); } catch (e) { this.full(e); } this.hbAt = now; this.tierSaved = tier; this.savedN = h.n; this.savedW = h.w; return true; }
+    if (!due) return false; this.rows(1); try { this.sql.exec(UPSERT, "hb", JSON.stringify(h)); } catch (e) { this.full(e); } this.hbAt = now; this.tierSaved = tier; this.savedN = h.n; this.savedW = h.w; this.diskSync = h.lastSync || 0; return true; }
   tickMs(B) { return B.slow ? 30000 : Math.max(TICK_MS, Math.ceil(86400 / (0.4 * B.rowsB)) * 1000); }   // every tick sets an alarm (one row): the ticks take at most 40 % of the rows share
   stopStream(why) { if (this.ws) { try { this.dur(Date.now()); this.ws.close(1000, why || "stop"); } catch (e) {} this.ws = null; } }
   async rest(B) { this.stopStream("daily budget: local"); this.hb.wait = 1;                             // local: no stream, no ticks; one wake-up after the reset (the phone normally syncs first)
@@ -243,7 +253,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
         const stop = (!edit && p.side * (o.stop - p.stop) > 0) ? o.stop : p.stop;                       // otherwise a stop is never loosened
         const be = (o.be || p.be) ? 1 : 0, own = (o.own === 1 || p.own === 1) ? 1 : 0, ownTs = edit ? p.ownTs : oTs;   // an owner's position stays one until it is closed; an older mark never replaces a newer one
         const srvKept = stop !== p.stop;                                                                 // the server's tighter stop stays in force
-        Object.assign(o, p, { pk, stop, be }); delete o._aw; delete o._opk; delete o.opk;                 // 1.7: the phone is here — the server's take-over ends
+        Object.assign(o, p, { pk, stop, be }); delete o.aw; delete o.opk;                                // 1.7: the phone is here — the server's take-over ends (1.9: the reference is on disk and leaves it now)
         if (own) { o.own = 1; o.ownTs = ownTs || p.ownTs || 0; if (edit || !o.ownRx) o.ownRx = now; if (!srvKept) delete o.osv; } else { delete o.own; delete o.ownTs; delete o.osv; delete o.ownRx; }
         if (!(o.openTs > 1e11) && opn0 > 1e11) o.openTs = opn0; if (!o.t0) o.t0 = now; if (o.pk !== pk0) o.pkTs = now;   // 1.8: first seen here; a new peak reported by the phone is a new peak
         if (nots && p.book !== "strict") o.ts = ts0;
@@ -254,9 +264,9 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     this.cached().slice().forEach(p => { if (!keep.has(p.id)) this.drop(p.id); });                       // the phone closed it
     this.flush(now);
     const en = body.enabled === false ? 0 : 1; if (en !== this.enabled() || !this.enSet) { this.en = en; this.enSet = true; this.m("enabled", en); }
-    const B = this.budget(); this.hb.lastSync = now; this.hb.wait = B.local ? 1 : 0;                      // the phone is here: the copy is fresh again
+    const B = this.budget(); this.hb.lastSync = now; this.sawSync = true; this.hb.wait = B.local ? 1 : 0;                      // the phone is here: the copy is fresh again
     const ot = body.ot === 1 ? 1 : 0, otCh = (this.hb.ot === 1 ? 1 : 0) !== ot; this.hb.ot = ot;         // 1.7: this phone's build knows «own_trail» (15.12.990+)
-    if (otCh) this.saveHb(now, true);                                                                    // 1.8: on disk at once — after a restart a stale «1» would let the server trail for a build that does not know the rule
+    if (otCh || now - (this.diskSync || 0) >= SYNC_LAG_MS) this.saveHb(now, true);                       // 1.9: …and the last sync when the disk is a minute behind it (at a 30-s cadence: every second sync, instead of the minute's own write)                                                                    // 1.8: on disk at once — after a restart a stale «1» would let the server trail for a build that does not know the rule
     if (!en) { this.stopStream("switched off on the phone"); this.wakeAt = 0; if (this.ctx.storage.deleteAlarm) { try { this.rows(1); await this.ctx.storage.deleteAlarm(); } catch (e) {} } }
     else if (!B.local && (this.cached().length || body.plan)) { const a = await this.ctx.storage.getAlarm(); if (!a || a > now + 60000) await this.setAlarm(now + 1000); }   // also replaces the wake-up set while local
     return this.state(now);
@@ -284,18 +294,18 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     if (p.book === "strict") p.ts = 1e15; const pk0 = p.pk, st0 = p.stop, be0 = p.be; let X, mv = 0;
     if (p.own === 1) { if (p.side * (px - p.pk) > 0) p.pk = px;                                       // 1.5: the owner's stop is executed; while the phone is here the phone moves it and sends it
       const h = this.hb || this.load(now);
-      if (h.ot === 1 && this.silent(now) > AWAY_MS) {                                          // 1.7: the phone is silent (and its build knows this rule) → the server takes the stop over
-        if (!p._aw) { p._aw = 1; p._opk = p.pk; }                                                     // take-over: the reference is the peak now, this price included — nothing earlier is credited
-        const d = p.pk - p._opk; if (p.side * d < 0) p._opk = p.pk;                                     // a reference beyond the peak (cannot happen) is dropped, never used
+      if (h.ot === 1 && this.away(now)) {                                          // 1.7: the phone is silent (and its build knows this rule) → the server takes the stop over
+        if (!p.aw) { p.aw = 1; p.opk = p.pk; mv = 1; }                                                // take-over: the reference is the peak now, this price included — nothing earlier is credited (1.9: on disk at once)
+        const d = p.pk - p.opk; if (p.side * d < 0) { p.opk = p.pk; mv = 1; }                         // a reference beyond the peak (cannot happen) is dropped, never used
         else if (p.side * d >= p.entry * STOP_NOW_PCT / 100) { const ns = +(p.stop + d).toPrecision(12);   // 1.8: in steps of 0.1 % of the entry …
-          if (p.side * (ns - p.stop) > 0 && p.side * (px - ns) > 0) { p.stop = ns; p.osv = 1; mv = 1; } p._opk = p.pk; } }   // only tighter, never through the price; … each step on disk at once
-      else if (p._aw) { delete p._aw; delete p._opk; }
+          if (p.side * (ns - p.stop) > 0 && p.side * (px - ns) > 0) { p.stop = ns; p.osv = 1; } p.opk = p.pk; mv = 1; } }   // only tighter, never through the price; … each step on disk at once
+      else if (p.aw) { delete p.aw; delete p.opk; mv = 1; }
       X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: p.osv === 1 ? "own_trail" : "stop" } : (p.side * (px - p.tgt) >= 0 ? { px: p.tgt, why: "target" } : null); }
     else { X = step(p, px, now, p.fee);
       if (p.book === "strict" && p.side * (st0 - p.stop) > 0) { p.stop = st0;                         // 1.6: the server never loosens a strict stop (the break-even step did when the phone's stop was already tighter)
         X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: p.be ? "trail" : "stop" } : ((X && X.why !== "stop" && X.why !== "trail") ? X : null); } }
     p.last = px; if (p.pk !== pk0) p.pkTs = now;
-    if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat, stop0: st0, own: p.own === 1 ? 1 : 0, ownTs: p.own === 1 ? (p.ownTs || 0) : 0 };   // ownTs: the owner's mark the server acted on
+    if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat, stop0: st0, own: p.own === 1 ? 1 : 0, ownTs: p.own === 1 ? (p.ownTs || 0) : 0, openTs: p.openTs || 0 };   // ownTs: the owner's mark the server acted on
       this.putClosed(c, now); this.drop(p.id); return c; }
     // on disk at once: break-even and a stop that is 0.1 % of the entry away from the stored one; smaller moves and a new peak within 5 minutes
     if (p.be !== be0 || mv || (p.stop !== st0 && this.far(p))) this.save(p);
@@ -326,14 +336,14 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
         if (this.ws === ws && (!this.budget().stream || this.enabled() === 0)) this.stopStream("daily budget"); } catch (e) {} });
       ws.addEventListener("close", () => { if (this.ws === ws) this.ws = null; }); ws.addEventListener("error", () => { if (this.ws === ws) this.ws = null; });
       return "opened"; } catch (e) { this.ws = null; return "error"; } }
-  closeRec(p, px, why, now) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px, why, by: p.by, ts: now, net: +(p.side * (px - p.entry) * p.qty - (p.fee || 0.2) / 100 * p.entry * p.qty).toFixed(2), src: "server", origin: p.src || "phone" };
+  closeRec(p, px, why, now) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px, why, by: p.by, ts: now, net: +(p.side * (px - p.entry) * p.qty - (p.fee || 0.2) / 100 * p.entry * p.qty).toFixed(2), src: "server", origin: p.src || "phone", openTs: p.openTs || 0 };
     this.putClosed(c, now); this.drop(p.id); return c; }
   win(now) { const pl = this.planO(), min = (pl && pl.min) || 30, W = min * 60000, t0 = Math.floor(now / W) * W, d0 = new Date(now); d0.setUTCHours(0, 0, 0, 0);
     let net = 0, day = 0; this.closedMap().forEach(c => { if (c.ts >= t0) net += c.net; if (c.ts >= d0.getTime()) day += c.net; });
     this.cached().forEach(p => { if (p.src === "server" && p.last > 0) net += p.side * (p.last - p.entry) * p.qty; });
     return { t0, min, net: +net.toFixed(2), day: +day.toFixed(2), goal: (pl && pl.goal) || 0 }; }
   async drive(now, fetcher) {
-    const h = this.load(now), pl = this.planO(), away = this.silent(now) > AWAY_MS, B = this.budget();
+    const h = this.load(now), pl = this.planO(), away = this.away(now), B = this.budget();
     const D = { ts: now, away, opens: [], rot: [], why: "" }; this.driveD = D;
     if (!pl || !pl.goal) { D.why = "no plan from the phone"; return D; }
     if (!away) { D.why = "phone online: the phone trades"; return D; }
