@@ -1,7 +1,7 @@
 globalThis.__QV_NO_PAUSE = 1;   // tests run the engine as if not paused
 // node --experimental-sqlite test-engine.mjs — server engine 1.0 offline tests (SQLite via node:sqlite, prices stubbed)
 import fs from "node:fs"; import { DatabaseSync } from "node:sqlite";
-import { step, cleanPos, prices, QVEngine, QVUsers, handleEngine, seatsApi, seatsReset, localUntil, localReset , seatsKnown, seatCount } from "./engine.js";
+import { step, cleanPos, cleanPlan, prices, QVEngine, QVUsers, handleEngine, seatsApi, seatsReset, localUntil, localReset , seatsKnown, seatCount } from "./engine.js";
 let ok = 0, bad = 0; const T = (n, c) => { c ? ok++ : (bad++, console.log("FAIL", n)); };
 const ctxOf = () => { const db = new DatabaseSync(":memory:"); let alarm = null;
   return { storage: { sql: { exec: (q, ...a) => { const st = db.prepare(q); if (/^\s*(SELECT)/i.test(q)) { const rows = st.all(...a); return { toArray: () => rows }; } st.run(...a); return { toArray: () => [] }; } },
@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.10");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.11");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -517,4 +517,32 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   T("1.10: a build that sends no number (15.12.990 and older) is served as before", !s.late && E.state(t15).lastSync === t15 + 12 * 60000);
   s = await E.sync({ ot: 1, sq: ["s2", 1], positions: [] }, t15 + 13 * 60000);
   T("1.10: the same number again (a retry of the same packet) is applied, not dropped", !s.late && s.positions.length === 0); }
+// 16) 1.11 — owner 3.12 17:53 «Решения ок по всем»: rotation never closes a position that carries the owner's own stop; a goal switched off on the phone
+//     stops the server's entries; a plan may say «no free slot»
+{ const t16 = Date.parse("2026-12-03T16:00:00Z"), H3 = 3 * 3600e3;
+  const mkF = (now) => async (u) => { u = String(u); if (u.includes("binance")) return new Response("[]"); const tk = decodeURIComponent(u.split("/chart/")[1].split("?")[0]); if (tk !== "MU") return new Response("{}", { status: 404 });
+    return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 100, regularMarketTime: (now - 60000) / 1000, chartPreviousClose: 98 } }] } })); };
+  const planR = { goal: 400, min: 30, slot: 1000, maxStk: 1, maxCr: 1, dayLoss: 200, cand: [{ tk: "MU", side: 1, mv: 9, grade: "A", src: "scan" }] };
+  const NOWP = (o) => Object.assign({ id: "NOW|" + (t16 - 5 * 60000) + "|1", book: "strict", tk: "NOW", side: 1, qty: 10, entry: 88, stop: 86, pk: 90 }, o);
+  const BTC = { id: "BTC-USD|" + (t16 - 600000) + "|1", book: "strict", tk: "BTC-USD", side: 1, qty: 0.01, entry: 100000, stop: 97000 };
+  const run = async (o, plan) => { const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; await E.sync({ ot: 1, positions: [NOWP(o), BTC], plan: planR }, t16);
+    for (let k = 1; k <= 5; k++) { E.check(E.cached()[0], 89.9, t16 + k * 1800e3); await E.sync(Object.assign({ ot: 1, positions: [NOWP(o), BTC] }, plan === undefined ? { plan: planR } : { plan }), t16 + k * 1800e3 + 1000); }
+    E.check(E.cached()[0], 89.9, t16 + H3 - 60000); const D = await E.drive(t16 + H3, mkF(t16 + H3)); return { E, D }; };
+  let R = await run({});
+  T("1.11: (control) a position 3 h old, in profit, no new peak, no owner's stop, every slot full, a fresh candidate → rotated as before: " + R.D.rot.join(" "), R.D.away === true && R.D.rot.length === 1 && /^NOW \+/.test(R.D.rot[0]));
+  R = await run({ own: 1, ownTs: t16 - 1000 });
+  T("1.11: the same position with the OWNER'S OWN STOP → never rotated (1.10 closed it «rotate»: the owner's stop was his word on where this position ends): rot " + (R.D.rot.join(" ") || "–") + ", opens " + (R.D.opens.join(" ") || "–"),
+    R.D.away === true && R.D.rot.length === 0 && R.E.cached().some(p => p.tk === "NOW" && p.own === 1) && !R.E.cached().some(p => p.tk === "MU") && ![...R.E.closedMap().values()].some(c => c.tk === "NOW"));
+  R = await run({}, null);
+  T("1.11: the goal switched off on the phone (it sends plan: null) → the server forgets the plan: no entry, no rotation while the phone is away (1.10 kept the old plan and went on toward a goal the owner had switched off): " + R.D.why,
+    R.D.away === true && R.D.rot.length === 0 && R.D.opens.length === 0 && /no plan/.test(R.D.why) && R.E.cached().some(p => p.tk === "NOW"));
+  { const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; await E.sync({ ot: 1, positions: [NOWP({}), BTC], plan: planR }, t16); await E.sync({ ot: 1, positions: [NOWP({}), BTC] }, t16 + 60000);
+    T("1.11: a packet with no «plan» field at all (an older build) leaves the plan as it is", !!E.planO() && E.planO().goal === 400);
+    await E.sync({ ot: 1, positions: [NOWP({}), BTC], plan: null }, t16 + 120000); const E2 = new QVEngine(E.ctx, {});
+    T("1.11: …and the forgotten plan is forgotten on disk too (an instance started afterwards has none)", E.planO() === null && E2.planO() === null); }
+  const c0 = cleanPlan({ goal: 100, maxStk: 0, maxCr: 0, cand: [] }), c1 = cleanPlan({ goal: 100, cand: [] }), c2 = cleanPlan({ goal: 100, maxStk: "x", maxCr: -3, cand: [] });
+  T("1.11: a plan may say «no free slot»: maxStk 0 / maxCr 0 are taken as 0 (1.10 turned 0 into 12 and 8); absent or not a number → 12 and 8 as before; negative → 0: " + [c0.maxStk, c0.maxCr, c1.maxStk, c1.maxCr, c2.maxStk, c2.maxCr].join(","),
+    c0.maxStk === 0 && c0.maxCr === 0 && c1.maxStk === 12 && c1.maxCr === 8 && c2.maxStk === 12 && c2.maxCr === 0);
+  { const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; await E.sync({ ot: 1, positions: [], plan: Object.assign({}, planR, { maxStk: 0, maxCr: 0 }) }, t16); const D = await E.drive(t16 + 10 * 60000, mkF(t16 + 10 * 60000));
+    T("1.11: with 0 slots in the plan and the phone away the server opens nothing (1.10 opened MU): " + (D.opens.join(" ") || "–"), D.away === true && !E.cached().some(p => p.tk === "MU")); } }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);

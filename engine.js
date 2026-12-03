@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.10";
+export const ENGINE_VERSION = "1.11";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -58,6 +58,13 @@ export const ENGINE_VERSION = "1.10";
 // The reference of a take-over (aw, opk) is now ON DISK, written at the take-over and with every step, removed by the next sync: where the object leaves
 // memory between ticks a reference kept in memory was new at every tick and the stop never moved. It is set only at a take-over, from the peak of that
 // moment, so nothing earlier can be credited (the fault of the first 1.7 was a reference kept from the last sync).
+// 1.11 (owner 3.12 17:53, «Решения ок по всем»):
+//  · rotation («close a stalled position in profit for a fresher candidate») never closes a position that carries the owner's own stop (own = 1): his stop is
+//    his word on where that position ends. Such a position still fills its slot.
+//  · a sync that carries plan: null (the goal is switched off on the phone) removes the plan: 1.10 kept the last one and went on entering toward a goal the
+//    owner had switched off whenever the phone was away. A packet without the field (an older build) changes nothing.
+//  · a plan's maxStk / maxCr of 0 mean «no free slot» (1.10 read 0 as «not given» → 12 and 8). 15.12.992 lowers them by the positions it does not send here
+//    (pairs, grid, Constructor, carry — they have their own exits) so the server's count of free slots stays what it was.
 // 1.10 (owner 3.12 15:57 «Исправляй»): a sync carries the phone's session id and the number of the sync in it (sq, 15.12.991+). A packet older than one
 // already taken from the same session is not applied at all — it describes the phone as it was (a late packet of a phone whose clock runs ahead could put
 // an older owner's edit back, known since 1.8). Its answer says late = 1. A new session (the app restarted) starts its own count.
@@ -138,12 +145,13 @@ export async function quotesDir(tks, fetcher, now) {
       if (v > 0 && at > 0 && pc > 0 && now - at <= STALE_MS) { const ch = (v / pc - 1) * 100; out[t] = { px: v, ts: at, dir: ch > 0 ? 1 : (ch < 0 ? -1 : 0), ch }; } } catch (e) {} }));
   return out;
 }
+const slots = (v, d) => (typeof v === "number" && isFinite(v)) ? Math.max(0, Math.min(30, Math.floor(v))) : d;   // 1.11: 0 is «no free slot», not «not given»
 export function cleanPlan(p) {
   if (!p || typeof p !== "object") return null; const goal = +p.goal, min = Math.max(5, Math.min(240, +p.min || 30));
   const C = (Array.isArray(p.cand) ? p.cand : []).slice(0, 40).map(c => { const tk = String(c && c.tk || "").toUpperCase(); if (!/^[A-Z0-9.^=\-]{1,24}$/.test(tk)) return null;
       const side = c.side > 0 ? 1 : (c.side < 0 ? -1 : 0); if (!side) return null; const g = String(c.grade || "").toUpperCase().slice(0, 2);
       return { tk, side, mv: +c.mv || 0, grade: g, stop: +c.stop > 0 ? +c.stop : null, tgt: +c.tgt > 0 ? +c.tgt : null, src: String(c.src || "scan").slice(0, 12) }; }).filter(Boolean);
-  return { goal: goal > 0 ? goal : 0, min, slot: Math.max(50, Math.min(20000, +p.slot || 900)), maxStk: Math.max(0, Math.min(30, +p.maxStk || 12)), maxCr: Math.max(0, Math.min(30, +p.maxCr || 8)),
+  return { goal: goal > 0 ? goal : 0, min, slot: Math.max(50, Math.min(20000, +p.slot || 900)), maxStk: slots(p.maxStk, 12), maxCr: slots(p.maxCr, 8),
            dayLoss: Math.max(0, +p.dayLoss || 0), cand: C, ts: +p.ts || 0 };
 }
 export function rank(C) { const gr = g => g === "A" ? 0 : (g === "B" ? 1 : 2); return C.slice().sort((a, b) => (gr(a.grade) - gr(b.grade)) || (Math.abs(b.mv) - Math.abs(a.mv))); }
@@ -248,6 +256,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     (body.drop || []).forEach(id => { id = String(id); const o = old[id]; if (o && o.src === "server") { this.drop(id); delete old[id]; } });   // the phone refused it
     Object.keys(old).forEach(id => { if (old[id].src === "server") keep.add(id); });                     // server opens wait for the phone
     if (body.plan) { const pl = cleanPlan(body.plan); if (pl) this.setPlan(pl, now); }
+    else if (body.plan === null && this.planO()) { this.plan = null; this.planK = ""; this.planAt = now; this.m("plan", "null"); }   // 1.11: the goal is switched off on the phone → no plan here either
     incoming.forEach(p => { const nots = p._nots; delete p._nots; if (p.book === "strict") p.ts = 1e15;
       const cl = C.get(p.id); if (cl && sameDeal(cl, p)) return;                                        // closed here, the phone has not seen it yet (1.6: the same position — a new one under a reused id is taken)
       let o = old[p.id]; if (o && !sameDeal(o, p)) { this.drop(p.id); o = null; }                       // 1.6: the id is reused by a new position → nothing of the old one is inherited
@@ -364,7 +373,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const C = rank(pl.cand.filter(c => !held.has(c.tk) && (c.grade === "A" || c.grade === "B" || c.src === "crypto") && (c.src === "crypto" || Math.abs(c.mv) >= 3)));
     // rotation: behind the goal, no free slot → close one stalled position that is in profit
     if (!free && C.length && room > 0) {
-      const cand = P.filter(p => p.last > 0 && now - (p.openTs || p.t0 || now) > ROT_AGE_MS && now - (p.pkTs || p.t0 || now) > ROT_FLAT_MS && p.side * (p.last / p.entry - 1) * 100 > (p.fee || 0.2) + 0.3)   // 1.8: a position with no known age is not «stalled»
+      const cand = P.filter(p => p.own !== 1 && p.last > 0 && now - (p.openTs || p.t0 || now) > ROT_AGE_MS && now - (p.pkTs || p.t0 || now) > ROT_FLAT_MS && p.side * (p.last / p.entry - 1) * 100 > (p.fee || 0.2) + 0.3)   // 1.8: a position with no known age is not «stalled» · 1.11: never a position with the owner's own stop
         .sort((a, b) => (a.side * (a.last / a.entry - 1)) - (b.side * (b.last / b.entry - 1)));
       if (cand.length) { const c = this.closeRec(cand[0], cand[0].last, "rotate", now); D.rot.push(c.tk + " +" + c.net); held.delete(c.tk); free = 1; if (/-USD$/.test(c.tk)) nCr--; else nStk--; }
     }
