@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.6";
+export const ENGINE_VERSION = "1.7";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -29,6 +29,11 @@ export const ENGINE_VERSION = "1.6";
 // phone's first sync (its copy is hours old). «Off» on the phone reaches a local engine. The owner's stop: a mark is an edit only when strictly newer, an
 // older mark never replaces a newer one, a mark without a valid stop is ignored; the server never loosens a strict stop by its own break-even step; an id
 // reused by a new position inherits nothing and is not blocked by the old position's close.
+// 1.7 (owner 3.12 08:54 «Ок» to «only tighter, only while the phone is silent for more than 3 minutes»): a position whose stop the owner set himself had no
+// trailing at all while the phone was away (the server executes his stop, the phone moves it by its «owner's room» rule). Now, while the phone has not
+// synced for AWAY_MS, the server moves that stop on exactly as far as the peak has moved on since the phone was last here (opk) — the distance between
+// his stop and the peak (his room) stays, the stop never loosens. A close by such a stop is «own_trail». When the phone is back it trails again itself;
+// the tighter stop stays (osv = 1) until the phone sends a tighter one or the owner edits his stop (his edit is taken exactly, as before).
 const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
 const HB_MS = 60000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
 const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss]);
@@ -118,7 +123,7 @@ export function rank(C) { const gr = g => g === "A" ? 0 : (g === "B" ? 1 : 2); r
 // --- one user's engine
 const UPSERT = "INSERT INTO meta (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
 const noTmp = (k, v) => (k[0] === "_" ? undefined : v);                                                     // «_…» fields live in memory only
-const coreOf = (p) => JSON.stringify(p, (k, v) => (k[0] === "_" || k === "last" || k === "pk" || k === "pkTs" || k === "stop") ? undefined : v);   // what must be on disk at once (the stop: see far())
+const coreOf = (p) => JSON.stringify(p, (k, v) => (k[0] === "_" || k === "last" || k === "pk" || k === "pkTs" || k === "opk" || k === "stop") ? undefined : v);   // what must be on disk at once (the stop: see far())
 const sameDeal = (a, b) => !!a && !!b && a.tk === b.tk && a.side === b.side && Math.abs(a.entry - b.entry) <= 1e-9 * Math.max(1, Math.abs(b.entry));   // one id, one position: ticker, side, entry
 const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
 const envNum = (env, k, def, cap) => { const e = +(env && env[k]); return Math.min(e > 0 && isFinite(e) ? e : def, cap); };   // 1.6: a missing / non-numeric / ≤ 0 setting → the default; never above the cap
@@ -216,11 +221,12 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
         const edit = p.own === 1 && (p.ownTs > oTs || (oTs > now + 60000 && p.ownTs !== oTs));
         const stop = (!edit && p.side * (o.stop - p.stop) > 0) ? o.stop : p.stop;                       // otherwise a stop is never loosened
         const be = (o.be || p.be) ? 1 : 0, own = (o.own === 1 || p.own === 1) ? 1 : 0, ownTs = edit ? p.ownTs : oTs;   // an owner's position stays one until it is closed; an older mark never replaces a newer one
-        Object.assign(o, p, { pk, stop, be }); if (own) { o.own = 1; o.ownTs = ownTs || p.ownTs || 0; } else { delete o.own; delete o.ownTs; }
+        const srvKept = stop !== p.stop;                                                                 // the server's tighter stop stays in force
+        Object.assign(o, p, { pk, stop, be }); if (own) { o.own = 1; o.ownTs = ownTs || p.ownTs || 0; o.opk = pk; if (!srvKept) delete o.osv; } else { delete o.own; delete o.ownTs; delete o.opk; delete o.osv; }   // 1.7: opk = the peak when the phone was last here
         if (nots && p.book !== "strict") o.ts = ts0;
         if (coreOf(o) !== this.savedCore.get(o.id) || this.far(o)) this.save(o);                         // on disk only what changed (1.5 rewrote every position on every sync)
         else if (o.stop !== this.savedStop.get(o.id)) o._d = 2; else if (o.pk !== pk0 && !o._d) o._d = 1; }   // a phone's trailing stop creeping by less than 0.1 %: with the next flush, like the server's own
-      else { this.cached().push(p); this.save(p); old[p.id] = p; }                                      // (the same id twice in one payload → one position, not two)
+      else { if (p.own === 1) p.opk = p.pk; this.cached().push(p); this.save(p); old[p.id] = p; }                                      // (the same id twice in one payload → one position, not two)
       keep.add(p.id); });
     this.cached().slice().forEach(p => { if (!keep.has(p.id)) this.drop(p.id); });                       // the phone closed it
     this.flush(now);
@@ -251,8 +257,10 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
 
   check(p, px, now) {   // one price for one position: same step as the app; returns the close or null
     if (p.book === "strict") p.ts = 1e15; const pk0 = p.pk, st0 = p.stop, be0 = p.be; let X;
-    if (p.own === 1) { if (p.side * (px - p.pk) > 0) p.pk = px;                                       // 1.5: the owner's stop is executed, not moved (the phone moves it and sends it)
-      X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: "stop" } : (p.side * (px - p.tgt) >= 0 ? { px: p.tgt, why: "target" } : null); }
+    if (p.own === 1) { if (p.side * (px - p.pk) > 0) p.pk = px;                                       // 1.5: the owner's stop is executed; while the phone is here the phone moves it and sends it
+      if (now - ((this.hb || this.load(now)).lastSync || 0) > AWAY_MS) {                              // 1.7: the phone is silent → the stop follows the peak, keeping the owner's room; only tighter
+        if (!(p.opk > 0)) p.opk = pk0; const d = p.pk - p.opk; if (p.side * d > 0) { p.stop = +(p.stop + d).toPrecision(12); p.opk = p.pk; p.osv = 1; } }
+      X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: p.osv === 1 ? "own_trail" : "stop" } : (p.side * (px - p.tgt) >= 0 ? { px: p.tgt, why: "target" } : null); }
     else { X = step(p, px, now, p.fee);
       if (p.book === "strict" && p.side * (st0 - p.stop) > 0) { p.stop = st0;                         // 1.6: the server never loosens a strict stop (the break-even step did when the phone's stop was already tighter)
         X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: p.be ? "trail" : "stop" } : ((X && X.why !== "stop" && X.why !== "trail") ? X : null); } }

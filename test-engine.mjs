@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.6");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.7");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -337,4 +337,45 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
     rF = await EF.fetch(new Request("https://e/engine/sync", { method: "POST", headers: { "x-qv-seats": "1" }, body: JSON.stringify({ positions: [mkP(10), mkP(11)], plan: plan12 }) })); const jF = await rF.json();
     T("1.6: Cloudflare refuses a write → the sync still answers 200, the engine is LOCAL until the reset and names the refusal (1.5: the request failed)", rF.status === 200 && jF.ok && jF.budget.local === true && jF.budget.by === "rows" && /rows written/.test(jF.budget.err) && +rF.headers.get("x-qv-local-until") > Date.now() && jF.positions.length === 2); }
   localReset(); seatsReset(); }
+// 13) engine 1.7 — the owner's stop while the phone is away (owner 3.12 08:54 «Ок»): follows the peak keeping his room, only tighter, only after 3 silent minutes
+{ const t13 = Date.parse("2026-12-03T09:00:00Z"), M3 = 3 * 60000, PO = (o) => Object.assign({ id: "SOL-USD|1|1", book: "strict", tk: "SOL-USD", side: 1, qty: 3, entry: 150, stop: 145.5, own: 1, ownTs: t13 - 1000 }, o);
+  const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; await E.sync({ positions: [PO({})] }, t13); const p = E.cached()[0];
+  E.check(p, 152, t13 + 60000); E.check(p, 153, t13 + M3 - 1000);
+  T("1.7: the phone is here (last sync under 3 min ago): +2 % — the owner's stop is NOT moved by the server", p.stop === 145.5 && p.pk === 153 && !p.osv);
+  E.check(p, 152.5, t13 + M3 + 1000);
+  T("1.7: 3 minutes of silence → the stop catches up with the peak made since the phone was last here: 145.5 + (153 − 150) = 148.5, room 4.5 kept", Math.abs(p.stop - 148.5) < 1e-9 && p.osv === 1 && Math.abs((p.pk - p.stop) - 4.5) < 1e-9);
+  E.check(p, 156, t13 + M3 + 60000);
+  T("1.7: a new peak 156 while away → stop 151.5 (the same 4.5 below the peak)", Math.abs(p.stop - 151.5) < 1e-9 && Math.abs(E.allPos()[0].stop - 151.5) < 1e-9);
+  E.check(p, 154, t13 + M3 + 120000); T("1.7: a pullback above the stop moves nothing", Math.abs(p.stop - 151.5) < 1e-9 && E.cached().length === 1);
+  let s13 = await E.sync({ positions: [PO({ stop: 147 })] }, t13 + M3 + 180000);
+  T("1.7: the phone is back with its own (looser) stop 147, no new edit → the server's tighter 151.5 stays, marked as the server's", Math.abs(s13.positions[0].stop - 151.5) < 1e-9 && s13.positions[0].osv === 1);
+  E.check(E.cached()[0], 157, t13 + M3 + 200000); T("1.7: the phone is here again → the server stops trailing (peak 157, stop still 151.5)", Math.abs(E.cached()[0].stop - 151.5) < 1e-9 && E.cached()[0].pk === 157);
+  const c13 = E.check(E.cached()[0], 151.4, t13 + M3 + 210000);
+  T("1.7: price through that stop → closed at 151.5 with why «own_trail» (+1.5 on entry 150 instead of −4.5 at the untouched 145.5)", !!c13 && c13.why === "own_trail" && Math.abs(c13.px - 151.5) < 1e-9 && c13.own === 1 && c13.net > 0);
+  // the owner's next edit beats the server's trailing; a tighter phone stop clears the mark
+  const E2 = new QVEngine(ctxOf(), {}); E2.seatsN = 1; await E2.sync({ positions: [PO({})] }, t13); E2.check(E2.cached()[0], 156, t13 + M3 + 1000);
+  s13 = await E2.sync({ positions: [PO({ stop: 146, ownTs: t13 + M3 + 5000 })] }, t13 + M3 + 6000);
+  T("1.7: the owner edits his stop after the server trailed (151.5 → 146, a NEW edit) → taken exactly, the server's mark is cleared", s13.positions[0].stop === 146 && !s13.positions[0].osv && s13.positions[0].opk === 156);
+  E2.check(E2.cached()[0], 158, t13 + 2 * M3 + 10000); s13 = await E2.sync({ positions: [PO({ stop: 149.5, ownTs: t13 + M3 + 5000 })] }, t13 + 2 * M3 + 20000);
+  T("1.7: away again → 148; the phone returns with a TIGHTER stop 149.5 → the phone's stop, no server mark", s13.positions[0].stop === 149.5 && !s13.positions[0].osv);
+  // short side, and positions without the owner's mark are untouched by this rule
+  const E3 = new QVEngine(ctxOf(), {}); E3.seatsN = 1; await E3.sync({ positions: [{ id: "BTC-USD|2|-1", book: "strict", tk: "BTC-USD", side: -1, qty: 0.01, entry: 100000, stop: 103000, own: 1, ownTs: t13 - 1000 }, { id: "ETH-USD|3|1", book: "strict", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, stop: 2950 }] }, t13);
+  const sh = E3.cached()[0], au = E3.cached()[1]; E3.check(sh, 98000, t13 + M3 + 1000); E3.check(au, 3010, t13 + M3 + 1000);
+  T("1.7: short: price 98 000 while away → stop 103 000 − 2 000 = 101 000 (never up)", Math.abs(sh.stop - 101000) < 1e-6 && sh.osv === 1);
+  E3.check(sh, 99500, t13 + M3 + 2000); T("1.7: short: a bounce moves nothing", Math.abs(sh.stop - 101000) < 1e-6);
+  T("1.7: a position without the owner's mark keeps the usual step (no opk / osv)", au.stop === 2950 && au.opk === undefined && au.osv === undefined);
+  // never looser, whatever the order of prices
+  { let s = 11; const rnd = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }; const E4 = new QVEngine(ctxOf(), {}); E4.seatsN = 1; await E4.sync({ positions: [PO({})] }, t13); const q = E4.cached()[0]; let prev = q.stop, loose = 0, room = 1e9, px = 150;
+    for (let i = 0; i < 4000 && E4.cached().length; i++) { px = Math.max(146, px + (rnd() - 0.48) * 0.4); E4.check(q, px, t13 + M3 + 1000 + i * 1000); if (q.stop < prev - 1e-9) loose++; prev = q.stop; room = Math.min(room, q.pk - q.stop); }
+    T("1.7: 4 000 random prices while away: the stop never moved back and the room never shrank below the owner's 4.5", loose === 0 && room > 4.5 - 1e-6); }
+  { const E6 = new QVEngine(ctxOf(), {}); E6.seatsN = 1; await E6.sync({ positions: [PO({})] }, t13); E6.check(E6.cached()[0], 152, t13 + 30000); await E6.sync({ positions: [PO({})] }, t13 + 60000);
+    E6.check(E6.cached()[0], 152.5, t13 + 60000 + M3 + 1000);
+    T("1.7: the catch-up counts from the phone's LAST sync (peak 152 then) — 145.5 + 0.5 = 146, not from the first one (148)", Math.abs(E6.cached()[0].stop - 146) < 1e-9);
+    const q6 = E6.cached()[0]; q6.opk = q6.pk + 5; E6.check(q6, 152.4, t13 + 60000 + M3 + 2000); T("1.7: a reference above the peak (damaged row) never moves the stop back", Math.abs(q6.stop - 146) < 1e-9);
+    const E7b = new QVEngine(ctxOf(), {}); E7b.seatsN = 1; await E7b.sync({ positions: [PO({})] }, t13); const w7 = E7b.budget().rows;
+    for (let i = 1; i <= 50; i++) { E7b.check(E7b.cached()[0], 150 + i * 0.01, t13 + i * 30000 - 5000); await E7b.sync({ positions: [PO({})] }, t13 + i * 30000); }
+    T("1.7: 50 syncs while the peak creeps (the reference peak changes every time) write " + (E7b.budget().rows - w7) + " rows, not 50", E7b.budget().rows - w7 <= 12 && E7b.cached()[0].opk === 150.5); }
+  // rows: a creeping peak is written by the 0.1 % rule, not on every tick
+  { const E5 = new QVEngine(ctxOf(), {}); E5.seatsN = 1; await E5.sync({ positions: [PO({})] }, t13); const q = E5.cached()[0], w0 = E5.budget().rows; for (let i = 1; i <= 600; i++) E5.check(q, 150 + i * 0.005, t13 + M3 + i * 1000);
+    T("1.7: 600 ticks of a creeping peak (+2 %) write " + (E5.budget().rows - w0) + " rows", E5.budget().rows - w0 <= 25 && Math.abs(q.stop - (145.5 + 3)) < 1e-6); } }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);
