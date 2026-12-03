@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.9";
+export const ENGINE_VERSION = "1.10";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -58,6 +58,9 @@ export const ENGINE_VERSION = "1.9";
 // The reference of a take-over (aw, opk) is now ON DISK, written at the take-over and with every step, removed by the next sync: where the object leaves
 // memory between ticks a reference kept in memory was new at every tick and the stop never moved. It is set only at a take-over, from the peak of that
 // moment, so nothing earlier can be credited (the fault of the first 1.7 was a reference kept from the last sync).
+// 1.10 (owner 3.12 15:57 «Исправляй»): a sync carries the phone's session id and the number of the sync in it (sq, 15.12.991+). A packet older than one
+// already taken from the same session is not applied at all — it describes the phone as it was (a late packet of a phone whose clock runs ahead could put
+// an older owner's edit back, known since 1.8). Its answer says late = 1. A new session (the app restarted) starts its own count.
 const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
 const HB_MS = 60000, SYNC_LAG_MS = 60000, OWN_PK_MS = 60000, OWN_GONE_MS = 45000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
 const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss]);
@@ -235,6 +238,9 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
 
   async sync(body, now) {
     now = now || Date.now(); this.load(now); body = body || {}; const C = this.closedMap();
+    const sq = Array.isArray(body.sq) && typeof body.sq[0] === "string" && body.sq[0] && +body.sq[1] > 0 ? [body.sq[0].slice(0, 40), +body.sq[1]] : null;   // 1.10
+    if (sq) { if (this.sqS === sq[0] && sq[1] < this.sqN) { this.hb.late = (this.hb.late || 0) + 1; return Object.assign(this.state(now), { late: 1 }); }
+      this.sqS = sq[0]; this.sqN = sq[1]; }
     [...new Set((body.ack || []).map(String))].slice(0, 400).forEach(id => { if (C.has(id)) { this.x("DELETE FROM closed WHERE id=?", id); C.delete(id); } });   // the phone applied (or refused) these closes
     const incoming = []; (Array.isArray(body.positions) ? body.positions : []).slice(0, 200).forEach(r => { const c = cleanPos(r); if (c) { if (!(+r.ts > 0)) c._nots = 1; incoming.push(c); } });
     const old = {}; this.cached().forEach(p => { old[p.id] = p; }); const keep = new Set();

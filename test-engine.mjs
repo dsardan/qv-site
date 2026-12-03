@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.9");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.10");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -502,4 +502,19 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
     const E5 = new QVEngine(ctxOf(), {}); E5.seatsN = 1; const N0 = NOWP(0, { id: "NOW|0|1" }); await E5.sync({ positions: [N0, BTC], plan: planR }, t14);
     await E5.sync({ positions: [N0, BTC], plan: planR }, t14 + 80 * 60000); E5.check(E5.cached().find(p => p.tk === "NOW"), 89.9, t14 + 85 * 60000); D = await E5.drive(t14 + 90 * 60000, mkF(t14 + 90 * 60000));
     T("1.8: …a position whose open time is unknown, first seen 90 minutes ago, no new peak since → not rotated yet (younger than 2 h as far as the server knows)", D.away === true && D.rot.length === 0); } }
+// 15) 1.10 — the order of the phone's packets (sq = [session, number])
+{ const t15 = Date.parse("2026-12-03T14:00:00Z"), A5 = 5 * 60000, OT = t15 - 3600e3, PO = (o) => Object.assign({ id: "SOL-USD|" + OT + "|1", book: "strict", tk: "SOL-USD", side: 1, qty: 3, entry: 150, stop: 145.5, own: 1, ownTs: t15 - 1000 }, o);
+  const E = new QVEngine(ctxOf(), {}); E.seatsN = 1;
+  await E.sync({ ot: 1, sq: ["s1", 1], positions: [PO({ stop: 146, ownTs: t15 + A5 - 10 * 60000 })] }, t15);                       // phone clock 10 min ahead: edit A (mark 5 min in the server's past … relative to its later self)
+  let s = await E.sync({ ot: 1, sq: ["s1", 3], positions: [PO({ stop: 149, ownTs: t15 + 2 * A5 + 60000 })] }, t15 + 60000);        // edit B, a mark far in the server's future
+  const w0 = E.budget().rows; s = await E.sync({ ot: 1, sq: ["s1", 2], positions: [PO({ stop: 146, ownTs: t15 + 2 * A5 })] }, t15 + 9.5 * 60000);   // the packet of an edit BETWEEN them arrives 9.5 minutes late: its mark is newer than the first receipt and no longer in the future
+  T("1.10: an older packet of the same session (number 2 after number 3) is not applied: stop " + s.positions[0].stop + ", the answer says late (1.9 took it: 149 → 146 — the case left open in 1.8), nothing written", s.positions[0].stop === 149 && s.late === 1 && E.budget().rows === w0 && E.state(t15).lastSync === t15 + 60000);
+  s = await E.sync({ ot: 1, sq: ["s1", 4], positions: [PO({ stop: 147, ownTs: t15 + 2 * A5 + 120000 })] }, t15 + 10 * 60000);
+  T("1.10: the next packet in order is applied as usual (the owner's newer edit 147 is taken exactly)", s.positions[0].stop === 147 && !s.late);
+  s = await E.sync({ ot: 1, sq: ["s2", 1], positions: [PO({ stop: 147, ownTs: t15 + 2 * A5 + 120000 })] }, t15 + 11 * 60000);
+  T("1.10: a new session (the app restarted) starts its own count — its first packet is applied", !s.late && E.state(t15).lastSync === t15 + 11 * 60000);
+  s = await E.sync({ ot: 1, positions: [PO({ stop: 147, ownTs: t15 + 2 * A5 + 120000 })] }, t15 + 12 * 60000);
+  T("1.10: a build that sends no number (15.12.990 and older) is served as before", !s.late && E.state(t15).lastSync === t15 + 12 * 60000);
+  s = await E.sync({ ot: 1, sq: ["s2", 1], positions: [] }, t15 + 13 * 60000);
+  T("1.10: the same number again (a retry of the same packet) is applied, not dropped", !s.late && s.positions.length === 0); }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);
