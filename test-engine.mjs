@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.12");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.13");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -564,4 +564,30 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   const E4 = new QVEngine(ctxOf(), {}); E4.seatsN = 1; await E4.sync({ ot: 1, positions: [], plan: Object.assign({}, base, { cand: [MU] }) }, t17);
   const D4 = await E4.drive(t17 + 10 * 60000, mkF(t17 + 10 * 60000));
   T("1.12: (control) a plan without the list (15.12.991 and older) works as before: MU opened: " + D4.opens.join(" "), E4.cached().some(p => p.tk === "MU") && JSON.stringify(E4.planO().busy) === "[]"); }
+// 18) 1.13 — rotation only for a candidate that takes the freed slot in the same pass
+{ const t18 = Date.parse("2026-12-03T18:00:00Z"), H3 = 3 * 3600e3;
+  const mkF = (now, o) => async (u) => { u = String(u); o = o || {};
+    if (u.includes("binance")) return new Response(JSON.stringify(o.ada ? [{ symbol: "ADAUSDT", lastPrice: "0.5", priceChangePercent: "3" }] : []));
+    const tk = decodeURIComponent(u.split("/chart/")[1].split("?")[0]); if (tk !== "MU" || o.noMu) return new Response("{}", { status: 404 });
+    return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 100, regularMarketTime: (now - 60000) / 1000, chartPreviousClose: o.muDown ? 102 : 98 } }] } })); };
+  const pos = (tk, e, o) => Object.assign({ id: tk + "|" + (t18 - 5 * 60000) + "|1", book: "strict", tk, side: 1, qty: 10, entry: e, stop: e * 0.97, pk: e * 1.02 }, o);
+  const BTC = { id: "BTC-USD|" + (t18 - 600000) + "|1", book: "strict", tk: "BTC-USD", side: 1, qty: 0.01, entry: 100000, stop: 97000 };   // never priced here → never a rotation candidate
+  const MU = { tk: "MU", side: 1, mv: 9, grade: "A", src: "scan" }, ADA = { tk: "ADA-USD", side: 1, mv: 0, grade: "", src: "crypto" };
+  const run = async (plan, fo, drives) => { const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; const P0 = [pos("NOW", 88), pos("HON", 200), BTC]; await E.sync({ ot: 1, positions: P0, plan }, t18);
+    for (let k = 1; k <= 5; k++) { E.cached().forEach(p => { if (p.tk !== "BTC-USD") E.check(p, p.entry * 1.02, t18 + k * 1800e3); }); await E.sync({ ot: 1, positions: P0, plan }, t18 + k * 1800e3 + 1000); }
+    E.cached().forEach(p => { if (p.tk !== "BTC-USD") E.check(p, p.entry * 1.02, t18 + H3 - 60000); });
+    const rot = [], opens = []; for (let d = 0; d < (drives || 2); d++) { const D = await E.drive(t18 + H3 + d * 30000, mkF(t18 + H3 + d * 30000, fo)); rot.push(...D.rot); opens.push(...D.opens); }
+    return { E, rot, opens, tks: E.cached().map(p => p.tk).sort().join(",") }; };
+  const base = { goal: 400, min: 30, slot: 1000, dayLoss: 200 };
+  let R = await run(Object.assign({}, base, { maxStk: 0, maxCr: 1, cand: [ADA] }), { ada: 1 });
+  T("1.13: the stock class is over-full (2 held, 0 slots: the phone holds 12 stock legs itself) and the only candidate is crypto, whose single slot is taken → NOTHING is rotated in two passes (1.12 closed HON, then NOW, in profit, and opened nothing): rot " + (R.rot.join(" ") || "–") + " · left " + R.tks,
+    R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
+  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [Object.assign({}, MU, { side: -1 })] }), {});
+  T("1.13: every slot full, the candidate is priced but AGAINST the day (a short while the day is up) → nothing rotated in two passes (1.12 closed a position in profit each pass for a candidate it then refused): rot " + (R.rot.join(" ") || "–") + " · " + R.opens.join(" "),
+    R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
+  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU] }), { noMu: 1 });
+  T("1.13: …the candidate has no price → nothing rotated: rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
+  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU] }), {}, 1);
+  T("1.13: (control) the candidate is priced and moves with the day, the stock class is exactly full → ONE position rotated in profit and the candidate opened in the same pass: rot " + R.rot.join(" ") + " · opens " + R.opens.join(" ") + " · left " + R.tks,
+    R.rot.length === 1 && R.opens.some(x => x === "MU▲:ok") && R.tks.split(",").includes("MU") && R.tks.split(",").length === 3); }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);

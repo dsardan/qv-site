@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.12";
+export const ENGINE_VERSION = "1.13";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -68,6 +68,10 @@ export const ENGINE_VERSION = "1.12";
 // 1.12 (review of 15.12.992, 3.12): the plan carries busy — the tickers of the positions the phone does not send. The server never opens in one of them, and a
 // change of that list is written to disk at once: the candidates on disk are up to 5 minutes old, and with the same number of such positions (one closed, one
 // opened in another ticker) the slots did not change, so the stored plan still offered the ticker that had just become busy.
+// 1.13 (second review of 15.12.992, 3.12; in the engine since rotation exists): rotation closed a stalled position in profit BEFORE it knew whether anything
+// could be opened in its place. With the position's class over-full (more positions than the plan's slots), or with every candidate unpriced or against the
+// day's direction, it closed one position in profit every 30 s and opened nothing. Now the candidates are priced first and a position is rotated only for a
+// candidate of its own class that would be opened in this same pass, when that class then has room.
 // 1.10 (owner 3.12 15:57 «Исправляй»): a sync carries the phone's session id and the number of the sync in it (sq, 15.12.991+). A packet older than one
 // already taken from the same session is not applied at all — it describes the phone as it was (a late packet of a phone whose clock runs ahead could put
 // an older owner's edit back, known since 1.8). Its answer says late = 1. A new session (the app restarted) starts its own count.
@@ -376,13 +380,20 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     let free = Math.max(0, pl.maxStk - nStk) + Math.max(0, pl.maxCr - nCr), room = Math.min(MAX_OPENS_TICK, MAX_OPENS_HOUR - H.n);
     const C = rank(pl.cand.filter(c => !held.has(c.tk) && (c.grade === "A" || c.grade === "B" || c.src === "crypto") && (c.src === "crypto" || Math.abs(c.mv) >= 3)));
     // rotation: behind the goal, no free slot → close one stalled position that is in profit
+    // 1.13: …only when a candidate can take the freed slot NOW: it is priced, moves with the day, is of the same class (stock / crypto) as the position, and
+    // that class then has room. 1.12 closed first and looked afterwards: with the class over-full, or every candidate unpriced or against the day, it closed a
+    // position in profit every 30 s and opened nothing.
+    let Q = null; const isCr = t => /-USD$/.test(t);
     if (!free && C.length && room > 0) {
       const cand = P.filter(p => p.own !== 1 && p.last > 0 && now - (p.openTs || p.t0 || now) > ROT_AGE_MS && now - (p.pkTs || p.t0 || now) > ROT_FLAT_MS && p.side * (p.last / p.entry - 1) * 100 > (p.fee || 0.2) + 0.3)   // 1.8: a position with no known age is not «stalled» · 1.11: never a position with the owner's own stop
         .sort((a, b) => (a.side * (a.last / a.entry - 1)) - (b.side * (b.last / b.entry - 1)));
-      if (cand.length) { const c = this.closeRec(cand[0], cand[0].last, "rotate", now); D.rot.push(c.tk + " +" + c.net); held.delete(c.tk); free = 1; if (/-USD$/.test(c.tk)) nCr--; else nStk--; }
+      if (cand.length) { Q = await quotesDir(C.slice(0, 15).map(c => c.tk), fetcher || fetch, now); const can = { s: false, c: false };
+        C.forEach(c => { const q = Q[c.tk]; if (q && q.dir === c.side) can[isCr(c.tk) ? "c" : "s"] = true; });
+        const pick = cand.find(p => isCr(p.tk) ? (can.c && nCr - 1 < pl.maxCr) : (can.s && nStk - 1 < pl.maxStk));
+        if (pick) { const c = this.closeRec(pick, pick.last, "rotate", now); D.rot.push(c.tk + " +" + c.net); held.delete(c.tk); free = 1; if (isCr(c.tk)) nCr--; else nStk--; } }
     }
     if (free > 0 && room > 0 && C.length) {
-      const Q = await quotesDir(C.slice(0, 15).map(c => c.tk), fetcher || fetch, now);
+      if (!Q) Q = await quotesDir(C.slice(0, 15).map(c => c.tk), fetcher || fetch, now);
       for (const c of C) { if (room <= 0 || free <= 0) break; const q = Q[c.tk]; if (!q) continue;
         const cr = /-USD$/.test(c.tk); if (cr ? nCr >= pl.maxCr : nStk >= pl.maxStk) continue;
         if (q.dir !== c.side) { D.opens.push(c.tk + ":against_day"); continue; }                      // falling → short, rising → long
