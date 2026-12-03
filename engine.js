@@ -220,7 +220,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
         if (nots && p.book !== "strict") o.ts = ts0;
         if (coreOf(o) !== this.savedCore.get(o.id) || this.far(o)) this.save(o);                         // on disk only what changed (1.5 rewrote every position on every sync)
         else if (o.stop !== this.savedStop.get(o.id)) o._d = 2; else if (o.pk !== pk0 && !o._d) o._d = 1; }   // a phone's trailing stop creeping by less than 0.1 %: with the next flush, like the server's own
-      else { this.cached().push(p); this.save(p); }
+      else { this.cached().push(p); this.save(p); old[p.id] = p; }                                      // (the same id twice in one payload → one position, not two)
       keep.add(p.id); });
     this.cached().slice().forEach(p => { if (!keep.has(p.id)) this.drop(p.id); });                       // the phone closed it
     this.flush(now);

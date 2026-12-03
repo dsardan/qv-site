@@ -258,6 +258,8 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   const EK2 = new QVEngine(ctxOf(), {}); await EK2.sync({ positions: [mkP(2, { stop: 99, sp: 1 })] }, t12); EK2.check(EK2.cached()[0], 101.5, t12 + 1000);
   sK = await EK2.sync({ positions: [mkP(2, { entry: 110, stop: 107, sp: 2.7 })] }, t12 + 2000);
   T("1.6: a strict id reused after a re-entry (entry 100 → 110): peak, break-even and stop of the old position are not inherited", sK.positions.length === 1 && sK.positions[0].entry === 110 && sK.positions[0].stop === 107 && sK.positions[0].be === 0 && sK.positions[0].pk === 110);
+  { const ED2 = new QVEngine(ctxOf(), {}); const sD = await ED2.sync({ positions: [mkP(12), mkP(12, { stop: 98 }), mkP(12, { stop: 97.5 })] }, t12);
+    T("1.6: the same id three times in one payload → ONE position (in memory and on disk), the tightest stop", sD.positions.length === 1 && ED2.allPos().length === 1 && sD.positions[0].stop === 98); }
   // b) the line is crossed by a TICK; the phone's next sync is served in full (closes, «local until», the server's clock) — three times at most, then refused
   const ctxL = ctxOf(), EL = new QVEngine(ctxL, { DO_DAY_BUDGET: "400" }), bodyL = JSON.stringify({ positions: [mkP(3), mkP(4)], plan: plan12 });
   const rqL = (path, post, q) => new Request("https://e/engine/" + path + (q || ""), Object.assign({ headers: { "x-qv-seats": "1" } }, post ? { method: "POST", body: post === 1 ? bodyL : post } : {}));
