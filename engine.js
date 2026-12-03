@@ -5,12 +5,20 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.4";
+export const ENGINE_VERSION = "1.5";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
 // reconnects the stream, polls stocks, REST fallback for crypto when the stream is down; entries toward the goal every 30 s.
-const PAUSE_UNTIL = Date.UTC(2026, 11, 3, 0, 5);   // 03.12 02:05 Israel time
+// 1.5 (owner 3.12 05:30 «Сделай чтобы не расходовал сверх лимита, переходил на локальный»): the engine never spends the account's free daily limit.
+// Every seat has a share of the daily budget (budget ÷ registered seats; the budget is at most 95 % of Cloudflare's 100 000 Durable Object requests a day).
+// At 85 % of its share the price stream closes, at 95 % the ticks slow to 30 s, at 100 % the engine is LOCAL until the limit resets (00:00 UTC):
+// no ticks, no stream, and the Worker refuses every request of that seat without touching the Durable Object. The answer that crosses the line is a
+// complete sync and says «local until …»; the phone keeps its own stops and sends nothing until then. After the reset the engine resumes on the phone's
+// first sync — or by its own wake-up a minute later when the phone is away.
+// Also 1.5: the owner's stop edit on the phone (own = 1 with a newer ownTs) is taken exactly, also when it is WIDER (never beyond 4 %), and the server does
+// not move the stop of such a position by itself: the phone moves it by its owner's-room rule and sends it. 1.0–1.4 kept the tighter old stop and closed there.
+const DAY_LIMIT = 100000, LOCAL_WAKE_MS = 60000;
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
@@ -44,8 +52,10 @@ export function cleanPos(p) {
   let sp = +p.sp; if (!(sp > 0)) sp = Math.abs(entry - stop) / entry * 100; sp = Math.max(0.3, Math.min(4, sp));
   let tgt = +p.tgt; if (!(tgt > 0) || side * (tgt - entry) <= 0) tgt = book === "open" ? entry * (1 + side * 2 * sp / 100) : (side > 0 ? 1e15 : 1e-12);
   const id = String(p.id || (book + "|" + tk + "|" + side)).slice(0, 80);
-  return { id, book, tk, side, qty, entry, stop, tgt, sp, pk: +p.pk > 0 ? +p.pk : entry, be: p.be ? 1 : 0,
+  const o = { id, book, tk, side, qty, entry, stop, tgt, sp, pk: +p.pk > 0 ? +p.pk : entry, be: p.be ? 1 : 0,
            ts: +p.ts > 0 ? +p.ts : Date.now(), fee: +p.feePct > 0 ? Math.min(2, +p.feePct) : 0.2, by: String(p.by || "").slice(0, 16) };
+  if (book === "strict" && p.own && +p.ownTs > 0) { o.own = 1; o.ownTs = +p.ownTs; }                         // 1.5: the owner set this stop himself
+  return o;
 }
 
 // --- prices: Binance spot (crypto, one request) + Yahoo chart (stocks, one per symbol); stale quotes dropped
@@ -121,7 +131,11 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     Object.keys(old).forEach(id => { if (old[id].src === "server") keep.add(id); });                     // server opens wait for the phone
     if (body.plan) { const pl = cleanPlan(body.plan); if (pl) this.m("plan", JSON.stringify(pl)); }
     incoming.forEach(p => { if (closedIds.has(p.id)) return;                                            // closed here, phone has not seen it yet
-      const o = old[p.id]; if (o) { p.pk = p.side * (o.pk - p.pk) > 0 ? o.pk : p.pk; if (p.side * (o.stop - p.stop) > 0) p.stop = o.stop; p.be = (o.be || p.be) ? 1 : 0; }   // never loosen a stop
+      const o = old[p.id]; if (o) { p.pk = p.side * (o.pk - p.pk) > 0 ? o.pk : p.pk;
+        const edit = p.own === 1 && p.ownTs > (o.ownTs || 0);                                          // 1.5: an owner's edit the server has not seen — taken exactly, also wider (cleanPos keeps it within 4 %)
+        if (!edit && p.side * (o.stop - p.stop) > 0) p.stop = o.stop;                                  // otherwise never loosen a stop
+        if (o.own === 1 && p.own !== 1) { p.own = 1; p.ownTs = o.ownTs; }                               // an owner's position stays one until it is closed
+        p.be = (o.be || p.be) ? 1 : 0; }
       this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); keep.add(p.id); });
     Object.keys(old).forEach(id => { if (!keep.has(id)) this.sql.exec("DELETE FROM pos WHERE id=?", id); });   // the phone closed it
     if (body.plan && body.enabled !== false) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.ctx.storage.setAlarm(now + 1000); }
@@ -150,7 +164,11 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   }
 
   check(p, px, now) {   // one price for one position: same step as the app; returns the close or null
-    if (p.book === "strict") p.ts = 1e15; const pk0 = p.pk, st0 = p.stop, be0 = p.be; const X = step(p, px, now, p.fee); p.last = px; if (p.pk !== pk0) p.pkTs = now;
+    if (p.book === "strict") p.ts = 1e15; const pk0 = p.pk, st0 = p.stop, be0 = p.be; let X;
+    if (p.own === 1) { if (p.side * (px - p.pk) > 0) p.pk = px;                                       // 1.5: the owner's stop is executed, not moved (the phone moves it and sends it)
+      X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: "stop" } : (p.side * (px - p.tgt) >= 0 ? { px: p.tgt, why: "target" } : null); }
+    else X = step(p, px, now, p.fee);
+    p.last = px; if (p.pk !== pk0) p.pkTs = now;
     if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat };
       this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now); this.sql.exec("DELETE FROM pos WHERE id=?", p.id); this.cache = null; return c; }
     if (p.stop !== st0 || p.be !== be0) this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); else p._dirty = 1;   // a moved stop is saved at once, the rest on flush
@@ -159,10 +177,13 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   flush() { (this.cache || []).forEach(p => { if (p._dirty) { delete p._dirty; this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); } }); }
   // --- billable units per UTC day (owner 2.12 12:25: the Free plan stopped at 100 000 DO requests — the bookTicker stream sent ~1.2 M messages/hour).
   // Cloudflare counts HTTP requests and alarms as 1, incoming WebSocket messages 20:1. Over BUDGET_STREAM the stream closes (stops fall back to 5-s REST
-  // polling, outbound fetches are not DO requests); over BUDGET_SLOW the alarm slows to 30 s. Budget from env DO_DAY_BUDGET (default 90 000).
+  // polling, outbound fetches are not DO requests); over BUDGET_SLOW the alarm slows to 30 s; at the whole share the engine is local (1.5, see the top).
+  // Budget from env DO_DAY_BUDGET (default 90 000, never above 95 000), divided by the number of registered seats the Worker reports.
   bill(u, now) { const d = new Date(now || Date.now()).toISOString().slice(0, 10); if (this.billD !== d) { this.billD = d; this.billN = +(this.m("bill|" + d) || 0); }
     this.billN += u; this.billU = (this.billU || 0) + u; if (this.billU >= 50) { this.billU = 0; this.m("bill|" + d, Math.round(this.billN)); } return this.billN; }
-  budget() { const b = +((this.env && this.env.DO_DAY_BUDGET) || 90000); return { b, n: Math.round(this.billN || 0), stream: (this.billN || 0) < b * 0.85, slow: (this.billN || 0) >= b * 0.95 }; }
+  seats() { if (!this.seatsN) this.seatsN = Math.max(1, Math.min(MAX_USERS, Math.floor(+this.m("seats") || 1))); return this.seatsN; }
+  budget() { const all = Math.min(+((this.env && this.env.DO_DAY_BUDGET) || 90000), DAY_LIMIT * 0.95), b = Math.floor(all / this.seats()), n = this.billN || 0, local = n >= b;   // 1.5: this seat's share; at 100 % → local
+    return { b, n: Math.round(n), seats: this.seats(), stream: n < b * 0.85, slow: n >= b * 0.95, local, until: local ? Date.parse(this.billD + "T00:00:00Z") + 864e5 : 0 }; }
   // --- live crypto stream (Binance !miniTicker@arr: one message per second with every changed coin; vc 1.3, was bookTicker per coin)
   onQuote(sym, bid, ask, now, counted) { const tk = String(sym).replace(/USDT$/, "-USD"); this.wsLast = now; if (!counted) this.wsMsgs = (this.wsMsgs || 0) + 1; let n = 0;
     this.cached().slice().forEach(p => { if (p.tk !== tk) return; const px = p.side > 0 ? bid : ask; if (!(px > 0)) return; if (this.check(p, px, now)) n++; });
@@ -224,7 +245,9 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   }
 
   async alarm() {
-    const now = Date.now(); this.bill(1, now); if (!globalThis.__QV_NO_PAUSE && now < PAUSE_UNTIL) return;   // paused: no new alarm until the phone syncs after the pause
+    const now = Date.now(); this.bill(1, now); const B = this.budget();
+    if (B.local) { if (this.ws) { try { this.ws.close(1000, "daily budget: local"); } catch (e) {} this.ws = null; }   // 1.5: local until the limit resets — nothing is spent; one wake-up after the reset
+      if (this.allPos().length || this.m("plan")) await this.ctx.storage.setAlarm(B.until + LOCAL_WAKE_MS); return; }
     if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
     try { await this.ensureStream(now); } catch (e) {}
     try { await this.tick(now); } catch (e) {}
@@ -233,11 +256,15 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   }
 
   async fetch(request) {
-    const url = new URL(request.url), now = Date.now(); this.bill(1, now);
-    if (request.method === "POST" && url.pathname.endsWith("/sync")) { let b = {}; try { b = await request.json(); } catch (e) {} return Response.json(await this.sync(b, now)); }
-    if (url.pathname.endsWith("/state")) return Response.json(this.state(now));
-    if (request.method === "POST" && url.pathname.endsWith("/viz")) { let b = null; try { b = await request.json(); } catch (e) {} return Response.json(this.vizPut(b, now)); }
-    if (url.pathname.endsWith("/vizstate")) return Response.json(this.vizGet(now));
+    const url = new URL(request.url), now = Date.now(); const sn = Math.floor(+request.headers.get("x-qv-seats") || 0);
+    if (sn >= 1 && Math.min(MAX_USERS, sn) !== this.seatsN) { this.seatsN = Math.min(MAX_USERS, sn); this.m("seats", this.seatsN); }   // 1.5: the Worker reports the registered seats → this seat's share
+    this.bill(0, now); const was = this.budget().local; this.bill(1, now);                             // «was»: already local today, before this request
+    const J = (o, st) => { const B = this.budget(), h = { "content-type": "application/json" }; if (B.local) h["x-qv-local-until"] = String(B.until); return new Response(JSON.stringify(o), { status: st || 200, headers: h }); };
+    if (was) { const B = this.budget(); return J({ ok: false, error: "budget_local", until: B.until, budget: B, v: ENGINE_VERSION, why: LOCAL_WHY }, 429); }
+    if (request.method === "POST" && url.pathname.endsWith("/sync")) { let b = {}; try { b = await request.json(); } catch (e) {} return J(await this.sync(b, now)); }
+    if (url.pathname.endsWith("/state")) return J(this.state(now));
+    if (request.method === "POST" && url.pathname.endsWith("/viz")) { let b = null; try { b = await request.json(); } catch (e) {} return J(this.vizPut(b, now)); }
+    if (url.pathname.endsWith("/vizstate")) return J(this.vizGet(now));
     return new Response("not found", { status: 404 });
   }
 }
@@ -293,10 +320,16 @@ export async function seatsApi(request, env, url) {
   return J({ ok: true, max: MAX_USERS, seats: Object.keys(o.t).map(k => ({ t: k.slice(0, 8), since: o.t[k].ts, by: o.t[k].by })) });
 }
 
+/* ---- local mode (engine 1.5) ---- a seat whose engine said «local until T» is refused here until T: no Durable Object request is made.
+   The map lives in the isolate; a new isolate learns it from the first answer of the Durable Object (header x-qv-local-until). */
+const LOCAL = new Map(), LOCAL_WHY = "the server's share of the Cloudflare free daily limit is used — the phone keeps its own stops until the limit resets (00:00 UTC)";
+export function localUntil(t, now) { const u = LOCAL.get(t) || 0; if (u && u <= now) LOCAL.delete(t); return u > now ? u : 0; }
+export function localNote(t, r, now) { try { const u = +r.headers.get("x-qv-local-until"); if (u > now && u - now < 26 * 3600e3) LOCAL.set(t, u); } catch (e) {} return r; }
+export function localReset() { LOCAL.clear(); }
+export const localResponse = (u) => new Response(JSON.stringify({ ok: false, error: "budget_local", until: u, v: ENGINE_VERSION, why: LOCAL_WHY }), { status: 429, headers: { "content-type": "application/json" } });
+export const seatCount = () => Math.max(1, Math.min(MAX_USERS, (seatsCache && seatsCache.o && seatsCache.o.t) ? Object.keys(seatsCache.o.t).length : 1));
+
 export async function handleEngine(request, env, url) {
-  /* owner 2.12 12:30 «Останови пока не войдем в лимит»: the engine is paused until the Free-plan day resets (00:00 UTC) + 5 min.
-     No Durable Object is touched while paused (every DO call would be a billable request); the phone holds its own stops. */
-  if (!globalThis.__QV_NO_PAUSE && Date.now() < PAUSE_UNTIL) return new Response(JSON.stringify({ ok: false, error: "paused", until: new Date(PAUSE_UNTIL).toISOString(), why: "Cloudflare Free plan: daily Durable Objects limit" }), { status: 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "Retry-After": String(Math.ceil((PAUSE_UNTIL - Date.now()) / 1000)) } });
   if (request.method === "OPTIONS") return cors(new Response(null, { status: 204 }));
   if (url.pathname.endsWith("/health")) return cors(Response.json({ ok: true, v: ENGINE_VERSION, bound: !!(env && env.QV_ENGINE) }));
   if (!env || !env.QV_ENGINE || !env.QV_USERS) return cors(Response.json({ ok: false, why: "engine not bound" }, { status: 503 }));
@@ -306,6 +339,7 @@ export async function handleEngine(request, env, url) {
   if (S) { if (!S.t[t]) { let took = false; if (isOwner(request, env)) { try { took = await seatAdd(env, t, Date.now(), "owner"); } catch (e) { took = false; } }
       if (!took) return cors(Response.json({ ok: false, why: "seat", hint: Object.keys(S.t).length >= MAX_USERS ? "all seats are taken" : "this phone has no seat: the owner's key gives it one" }, { status: 403 })); } }
   else { const reg = await env.QV_USERS.get(env.QV_USERS.idFromName("registry")).fetch("https://u/?t=" + t); if (!reg.ok) return cors(reg); }   // KV or the registry did not answer: old path for this request, nobody is locked out
-  const stub = env.QV_ENGINE.get(env.QV_ENGINE.idFromName(t));
-  return cors(await stub.fetch(new Request("https://e" + url.pathname, request)));
+  const lu = localUntil(t, Date.now()); if (lu) return cors(localResponse(lu));                          // 1.5: local — refused here, the Durable Object is not touched
+  const stub = env.QV_ENGINE.get(env.QV_ENGINE.idFromName(t)); const h = new Headers(request.headers); h.set("x-qv-seats", String(seatCount()));
+  return cors(localNote(t, await stub.fetch(new Request(new Request("https://e" + url.pathname, request), { headers: h })), Date.now()));
 }

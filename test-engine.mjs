@@ -1,7 +1,7 @@
 globalThis.__QV_NO_PAUSE = 1;   // tests run the engine as if not paused
 // node --experimental-sqlite test-engine.mjs — server engine 1.0 offline tests (SQLite via node:sqlite, prices stubbed)
 import fs from "node:fs"; import { DatabaseSync } from "node:sqlite";
-import { step, cleanPos, prices, QVEngine, QVUsers, handleEngine, seatsApi, seatsReset } from "./engine.js";
+import { step, cleanPos, prices, QVEngine, QVUsers, handleEngine, seatsApi, seatsReset, localUntil, localReset } from "./engine.js";
 let ok = 0, bad = 0; const T = (n, c) => { c ? ok++ : (bad++, console.log("FAIL", n)); };
 const ctxOf = () => { const db = new DatabaseSync(":memory:"); let alarm = null;
   return { storage: { sql: { exec: (q, ...a) => { const st = db.prepare(q); if (/^\s*(SELECT)/i.test(q)) { const rows = st.all(...a); return { toArray: () => rows }; } st.run(...a); return { toArray: () => [] }; } },
@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.4");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.5");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -136,4 +136,66 @@ E9.vizPut({ v: "974", kpi: { strictEq: 10010 } }, t9 + 4 * 60000 + 20000);
 let V9 = E9.vizGet(t9 + 5 * 60000); T("viz: 5 minute points, same minute overwritten, last snapshot kept", V9.series.length === 5 && V9.series[4].s === 10010 && V9.snap.kpi.strictEq === 10010 && V9.snapTs === t9 + 4 * 60000 + 20000 && V9.engine);
 E9.vizPut({ kpi: { strictEq: 1 } }, t9 + 3 * 864e5 + 120000); V9 = E9.vizGet(t9 + 3 * 864e5 + 120000); T("viz: points older than 3 days dropped", V9.series.length === 4);
 T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).why === "too_big");
+// 10) engine 1.5 — the owner's stop edit on the phone is taken exactly (also wider) and is not moved by the server
+{ const E10 = new QVEngine(ctxOf(), {}), t10 = 1796400000000, P = (o) => Object.assign({ id: "SOL-USD|1|1", book: "strict", tk: "SOL-USD", side: 1, qty: 3, entry: 150 }, o);
+  await E10.sync({ positions: [P({ stop: 149.3 })] }, t10);
+  let s10 = await E10.sync({ positions: [P({ stop: 145.5 })] }, t10 + 1000);
+  T("1.5: a looser stop WITHOUT the owner's mark is still not taken", s10.positions[0].stop === 149.3 && !s10.positions[0].own);
+  s10 = await E10.sync({ positions: [P({ stop: 145.5, own: 1, ownTs: t10 + 2000 })] }, t10 + 3000);
+  T("1.5: the owner's wider stop (150 → 145.5, −3 %) is taken exactly", s10.positions[0].stop === 145.5 && s10.positions[0].own === 1 && s10.positions[0].ownTs === t10 + 2000);
+  let c10 = E10.check(E10.cached()[0], 149.1, t10 + 4000);
+  T("1.5: a 0.6 % dip below the OLD stop 149.3 leaves it open (1.0–1.4 closed here)", c10 === null && E10.allPos().length === 1);
+  E10.check(E10.cached()[0], 153.3, t10 + 5000); E10.flush();
+  T("1.5: +2.2 % — the server does not move the owner's stop by itself (no break-even, no trail of its own)", E10.allPos()[0].stop === 145.5 && E10.allPos()[0].pk === 153.3 && !E10.allPos()[0].be);
+  s10 = await E10.sync({ positions: [P({ stop: 146.4, own: 1, ownTs: t10 + 2000 })] }, t10 + 6000);
+  T("1.5: the phone's tighter stop for the same edit is taken (its owner's-room rule moved it)", s10.positions[0].stop === 146.4);
+  s10 = await E10.sync({ positions: [P({ stop: 145.5, own: 1, ownTs: t10 + 2000 })] }, t10 + 7000);
+  T("1.5: the SAME edit cannot loosen the stop again", s10.positions[0].stop === 146.4);
+  s10 = await E10.sync({ positions: [P({ stop: 144.6, own: 1, ownTs: t10 + 9000 })] }, t10 + 10000);
+  T("1.5: a NEWER edit, wider, is taken", s10.positions[0].stop === 144.6 && s10.positions[0].ownTs === t10 + 9000);
+  s10 = await E10.sync({ positions: [P({ stop: 140, own: 1, ownTs: t10 + 12000 })] }, t10 + 13000);
+  T("1.5: an edit beyond 4 % is cut to 4 % (144)", Math.abs(s10.positions[0].stop - 144) < 1e-9);
+  s10 = await E10.sync({ positions: [P({ stop: 143 })] }, t10 + 14000);
+  T("1.5: the phone no longer sends the mark → still the owner's position, stop not loosened", s10.positions[0].own === 1 && Math.abs(s10.positions[0].stop - 144) < 1e-9);
+  c10 = E10.check(E10.cached()[0], 143.9, t10 + 15000);
+  T("1.5: price through the owner's stop → closed at it", !!c10 && Math.abs(c10.px - 144) < 1e-9 && c10.why === "stop" && E10.allPos().length === 0);
+  const E10b = new QVEngine(ctxOf(), {}); await E10b.sync({ positions: [{ id: "o", book: "open", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, sp: 2, own: 1, ownTs: t10 }] }, t10);
+  T("1.5: the mark is for the strict book only (open-exchange positions keep the lab step)", !E10b.allPos()[0].own);
+  const E10c = new QVEngine(ctxOf(), {}); await E10c.sync({ positions: [{ id: "n", book: "strict", tk: "BTC-USD", side: -1, qty: 0.01, entry: 100000, stop: 101000 }] }, t10);
+  E10c.check(E10c.cached()[0], 97900, t10 + 1000); E10c.flush();
+  T("1.5: a position without the mark is managed as before (short +2.1 % → break-even set by the server)", E10c.allPos()[0].be === 1 && E10c.allPos()[0].stop < 101000); }
+// 11) engine 1.5 — the share of the daily budget, LOCAL at 100 %, nothing spent until the reset
+{ const ctx11 = ctxOf(), E11 = new QVEngine(ctx11, { DO_DAY_BUDGET: "1000" }); const body = JSON.stringify({ positions: [{ tk: "SOL-USD", side: 1, qty: 1, entry: 150, stop: 147 }] });
+  const rq = (path, seats, post) => new Request("https://e/engine/" + path, Object.assign({ headers: seats ? { "x-qv-seats": String(seats) } : {} }, post ? { method: "POST", body } : {}));
+  let r11 = await E11.fetch(rq("sync", 2, 1)), j11 = await r11.json();
+  T("1.5: share = budget ÷ registered seats (1000 ÷ 2 = 500)", j11.ok && j11.budget.b === 500 && j11.budget.seats === 2 && j11.budget.local === false && j11.budget.until === 0 && !r11.headers.get("x-qv-local-until"));
+  E11.bill(497, Date.now()); r11 = await E11.fetch(rq("sync", 2, 1)); j11 = await r11.json();
+  T("1.5: 499 of 500 → still served, ticks already slow", r11.status === 200 && j11.budget.n === 499 && j11.budget.slow && !j11.budget.local);
+  r11 = await E11.fetch(rq("sync", 2, 1)); j11 = await r11.json(); const until = Date.parse(new Date().toISOString().slice(0, 10) + "T00:00:00Z") + 864e5;
+  T("1.5: the request that reaches 100 % is a complete sync and says «local until 00:00 UTC»", r11.status === 200 && j11.ok && j11.positions.length === 1 && j11.budget.local === true && j11.budget.until === until && +r11.headers.get("x-qv-local-until") === until);
+  const n0 = E11.budget().n; r11 = await E11.fetch(rq("sync", 2, 1)); j11 = await r11.json();
+  T("1.5: local → a later request is refused (429 budget_local, until, nothing processed)", r11.status === 429 && j11.error === "budget_local" && j11.until === until && +r11.headers.get("x-qv-local-until") === until && j11.positions === undefined);
+  E11.ws = new FakeWS(); await E11.alarm();
+  T("1.5: alarm while local → stream closed, no tick, ONE wake-up a minute after the reset", E11.ws === null && ctx11._alarm() === until + 60000 && (+E11.m("ticks") || 0) === 0);
+  T("1.5: what a local engine spends is only the requests that still reach it", E11.budget().n === n0 + 2);
+  const realNow = Date.now; Date.now = () => realNow() + 864e5;
+  try { r11 = await E11.fetch(rq("state", 2)); j11 = await r11.json(); T("1.5: after the reset (next UTC day) the engine serves again", r11.status === 200 && j11.ok && j11.budget.local === false && j11.budget.n === 1 && !r11.headers.get("x-qv-local-until"));
+    await E11.alarm(); T("1.5: …and its alarm ticks again every 5 s", ctx11._alarm() > Date.now() && ctx11._alarm() <= Date.now() + 5000); } finally { Date.now = realNow; }
+  T("1.5: one seat → the whole budget; the budget is never above 95 % of the free limit", new QVEngine(ctxOf(), {}).budget().b === 90000 && new QVEngine(ctxOf(), { DO_DAY_BUDGET: "250000" }).budget().b === 95000);
+  // the Worker: after «local» nothing reaches the Durable Object
+  const kv = { m: new Map(), async get(k) { return this.m.has(k) ? this.m.get(k) : null; }, async put(k, v) { this.m.set(k, v); } }; const A = "c".repeat(32), B = "d".repeat(32);
+  kv.m.set("engine:seats", JSON.stringify({ v: 1, t: { [A]: { ts: 1, by: "owner" }, [B]: { ts: 2, by: "owner" } } }));
+  const objs = {}; let calls = 0, seen = ""; const NS = { idFromName: (n) => n, get: (id) => { const o = (objs[id] = objs[id] || new QVEngine(ctxOf(), { DO_DAY_BUDGET: "40" })); return { fetch: (q) => { calls++; seen = q.headers.get("x-qv-seats"); return o.fetch(q); } }; } };
+  const envW = { QV_ENGINE: NS, QV_USERS: stubNS(QVUsers), INVITES: kv, ADMIN_KEY: "k" }; seatsReset(); localReset();
+  const callW = (t) => handleEngine(new Request("https://engine.x/engine/sync", { method: "POST", headers: { "x-qv-token": t }, body }), envW, new URL("https://engine.x/engine/sync"));
+  let last = null, st = []; for (let i = 0; i < 20; i++) { last = await callW(A); st.push(last.status); }
+  const jl = await last.json();
+  T("1.5 Worker: 2 registered seats → the Durable Object is told «2» and its share is 20 of 40", seen === "2" && objs[A].budget().b === 20);
+  T("1.5 Worker: request 20 crosses the line (200, local); the phone's next requests would be refused", st.slice(0, 19).every(x => x === 200) && st[19] === 200 && jl.budget.local === true && localUntil(A, Date.now()) === jl.budget.until);
+  const c0 = calls; let st2 = []; for (let i = 0; i < 50; i++) { const r = await callW(A); st2.push(r.status); if (i === 0) last = r; }
+  const j2 = await last.json();
+  T("1.5 Worker: 50 more requests while local → all 429 budget_local and NOT ONE reaches the Durable Object", st2.every(x => x === 429) && calls === c0 && j2.error === "budget_local" && j2.until === jl.budget.until && last.headers.get("access-control-allow-origin") === "*");
+  T("1.5 Worker: the seat's spending stopped at its share (20), the other seat is served", objs[A].budget().n === 20 && (await callW(B)).status === 200 && calls === c0 + 1);
+  localReset(); const r3 = await callW(A); T("1.5 Worker: a new isolate (empty map) asks once, learns «local» from the answer and refuses again without asking", r3.status === 429 && calls === c0 + 2 && localUntil(A, Date.now()) > 0 && (await callW(A)).status === 429 && calls === c0 + 2);
+  localReset(); seatsReset(); }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);

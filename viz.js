@@ -1,3 +1,4 @@
+import { localUntil, localNote, seatCount } from "./engine.js";
 // viz.js — QuantView process visualisation site (owner 2.12 01:12 «сайт визуализации всех процессов… вход только с разрешённых mail-адресов,
 // таблица адресов в аппликации»). Host viz.<domain> (or /viz/ on the main host).
 // Who may enter: the e-mail proved by Cloudflare Access (one-time PIN to that address; JWT in Cf-Access-Jwt-Assertion, verified here against the
@@ -58,7 +59,8 @@ export async function vizSite(req, env, url, fetcher) {
   const path = url.pathname.replace(/^\/viz/, "") || "/";
   if (path === "/api/state") {
     if (!/^[a-f0-9]{32}$/.test(cfg.token || "") || !env.QV_ENGINE) return J({ ok: false, error: "no_data_source" }, 503);
-    const r = await env.QV_ENGINE.get(env.QV_ENGINE.idFromName(cfg.token)).fetch(new Request("https://e/engine/vizstate"));
+    const lu = localUntil(cfg.token, Date.now()); if (lu) return J({ ok: false, error: "budget_local", until: lu }, 429);   // engine 1.5: local — no Durable Object request
+    const r = localNote(cfg.token, await env.QV_ENGINE.get(env.QV_ENGINE.idFromName(cfg.token)).fetch(new Request("https://e/engine/vizstate", { headers: { "x-qv-seats": String(seatCount()) } })), Date.now());
     const h = new Headers(r.headers); h.set("Cache-Control", "no-store"); return new Response(r.body, { status: r.status, headers: h });
   }
   if (path === "/api/me") return J({ ok: true, email: who.email });
