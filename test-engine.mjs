@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.13");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.14");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -598,4 +598,43 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU] }), {}, 1);
   T("1.13: (control) the candidate is priced and moves with the day, the stock class is exactly full → ONE position rotated in profit and the candidate opened in the same pass: rot " + R.rot.join(" ") + " · opens " + R.opens.join(" ") + " · left " + R.tks,
     R.rot.length === 1 && R.opens.some(x => x === "MU▲:ok") && R.tks.split(",").includes("MU") && R.tks.split(",").length === 3); }
+// 19) 1.14 — what happens DURING the quote fetch (the stream goes on, the phone may sync) is seen before anything is closed or opened
+{ const t19 = Date.parse("2026-12-03T19:00:00Z"), H3 = 3 * 3600e3, now = t19 + H3;
+  const pos = (tk, e, o) => Object.assign({ id: tk + "|" + (t19 - 5 * 60000) + "|1", book: "strict", tk, side: 1, qty: 10, entry: e, stop: e * 0.97, pk: e * 1.02 }, o);
+  const ADA = { tk: "ADA-USD", side: 1, mv: 0, grade: "", src: "crypto" }, base = { goal: 400, min: 30, slot: 1000, dayLoss: 200 };
+  const planX = Object.assign({}, base, { maxStk: 0, maxCr: 2, cand: [ADA] }), two = () => [pos("ETH-USD", 3000), pos("SOL-USD", 150)];
+  const setup = async (plan, P0, ctx) => { const E = new QVEngine(ctx || ctxOf(), {}); E.seatsN = 1; await E.sync({ ot: 1, positions: P0, plan }, t19);
+    for (let k = 1; k <= 5; k++) { E.cached().forEach(p => { if (p.tk !== "BTC-USD") E.check(p, p.entry * 1.02, t19 + k * 1800e3); }); await E.sync({ ot: 1, positions: P0, plan }, t19 + k * 1800e3 + 1000); }
+    E.cached().forEach(p => { if (p.tk !== "BTC-USD") E.check(p, p.entry * 1.02, t19 + H3 - 60000); }); return E; };
+  const mkF = (hook, o) => { o = o || {}; const f = async (u) => { u = String(u); f.n++; if (u.includes("binance")) { if (hook && !f.done) { f.done = 1; await hook(); }
+      return new Response(JSON.stringify([{ symbol: "ADAUSDT", lastPrice: "0.5", priceChangePercent: o.down ? "-3" : "3" }])); } return new Response("{}", { status: 404 }); }; f.n = 0; return f; };
+  const cl = E => [...E.closedMap().values()].map(c => c.tk + " " + c.why + " " + c.net).sort().join(" | ");
+  { const E = await setup(planX, two()); const D = await E.drive(now, mkF(null));
+    T("1.14: (control) nothing happens during the fetch → one stalled position rotated in profit and ADA opened in the same pass: " + D.rot.join(" ") + " · " + D.opens.join(" "), D.rot.length === 1 && D.opens.includes("ADA-USD▲:ok") && /rotate/.test(cl(E))); }
+  { const E = await setup(planX, two()); const hook = () => { E.cached().slice().forEach(p => { E.check(p, p.entry * 1.0005, now + 300); }); };   // both prices fall back to the entry + 0.05 % while the quotes are fetched
+    const D = await E.drive(now, mkF(hook));
+    T("1.14: the price slips to the entry during the fetch → NOT rotated (1.13 closed it «rotate» at a net loss — it had judged the profit before the fetch): rot " + (D.rot.join(" ") || "–") + " · closed " + (cl(E) || "–"), D.rot.length === 0 && cl(E) === "" && E.cached().length === 2 && D.opens.length === 0); }
+  { const E = await setup(planX, two()); let mid = ""; const hook = () => { E.cached().slice().forEach(p => { E.check(p, p.stop * 0.998, now + 300); }); mid = cl(E); };                       // both stops fire while the quotes are fetched
+    const D = await E.drive(now, mkF(hook));
+    T("1.14: the stream closes the positions at their stops during the fetch → their «stop» records stand, nothing is closed «rotate» over them (1.13 replaced one «stop» record by a «rotate» one): " + cl(E), D.rot.length === 0 && mid !== "" && !/rotate/.test(cl(E)) && cl(E).split(" | ").filter(x => / (stop|own_trail|trail) /.test(x)).length === 2);
+    T("1.14: …and the slots those stops freed are seen at once: the candidate is opened into a free slot in the same pass, no rotation needed: " + D.opens.join(" "), D.opens.includes("ADA-USD▲:ok") && E.cached().map(p => p.tk).join(",") === "ADA-USD"); }
+  { const P0 = two(), E = await setup(planX, P0); const hook = async () => { await E.sync({ ot: 1, positions: P0.map(p => Object.assign({}, p, { own: 1, ownTs: now + 200 })), plan: planX }, now + 300); };   // the phone comes back while the quotes are fetched
+    const D = await E.drive(now, mkF(hook));
+    T("1.14: the phone syncs during the fetch (and puts the owner's stop on the positions) → nothing rotated, nothing opened, «phone online» (1.13 still closed ETH «rotate» and opened ADA): " + D.why + " · rot " + (D.rot.join(" ") || "–") + " · opens " + (D.opens.join(" ") || "–"),
+      D.rot.length === 0 && D.opens.length === 0 && /phone online/.test(D.why) && cl(E) === "" && E.cached().length === 2 && E.cached().every(p => p.own === 1)); }
+  { const P0 = [pos("ETH-USD", 3000)], E = await setup(planX, P0); const hook = async () => { await E.sync({ ot: 1, positions: P0, plan: planX }, now + 300); };   // one free crypto slot; the phone comes back during the fetch
+    const D = await E.drive(now, mkF(hook));
+    T("1.14: a FREE slot and the phone syncs during the fetch → the server opens nothing (in the engine since 1.1: it opened ADA after the phone was back): " + D.why + " · opens " + (D.opens.join(" ") || "–"), D.opens.length === 0 && /phone online/.test(D.why) && !E.cached().some(p => p.tk === "ADA-USD")); }
+  { const stocks = Array.from({ length: 14 }, (_, i) => ({ tk: "S" + i, side: 1, mv: 9, grade: "A", src: "scan" })), BTC = { id: "BTC-USD|" + (t19 - 600000) + "|1", book: "strict", tk: "BTC-USD", side: 1, qty: 0.01, entry: 100000, stop: 97000 };
+    const E = await setup(Object.assign({}, base, { maxStk: 0, maxCr: 1, cand: stocks.concat([ADA]) }), [pos("NOW", 88), pos("HON", 200), BTC]); let n = 0, rot = 0;
+    for (let d = 0; d < 20; d++) { const f = mkF(null); const D = await E.drive(now + d * 30000, f); n += f.n; rot += D.rot.length; }
+    T("1.14: stocks over-full, 14 stock candidates and one crypto candidate whose slot is taken: 20 passes ask for NO quotes and rotate nothing (1.13: 300 requests for nothing; 1.12: two wrong closes): requests " + n + ", rotations " + rot, n === 0 && rot === 0); }
+  { const ctx = ctxOf(), E = await setup(planX, two(), ctx); let n = 0, rot = 0, asks = 0;
+    for (let d = 0; d < 20; d++) { const f = mkF(null, { down: 1 }); const D = await E.drive(now + d * 30000, f); n += f.n; asks += f.n ? 1 : 0; rot += D.rot.length; }
+    T("1.14: every slot full and the only candidate moves AGAINST the day: in 20 passes (10 minutes) the quotes are asked twice — once, then again after 5 minutes — and nothing is rotated: asks " + asks + ", rotations " + rot, asks === 2 && rot === 0 && E.cached().length === 2);
+    const E2 = new QVEngine(ctx, {}); E2.seatsN = 1; const t2 = E.load(now).rm + 120000; E2.cached().forEach(p => { E2.check(p, p.entry * 1.02, t2 - 500); });   // the object left memory: a new instance, the positions priced again
+    const f2 = mkF(null, { down: 1 }); const st2 = E2.cached().filter(p => p.last > 0 && t2 - (p.openTs || p.t0 || t2) > 7200e3 && t2 - (p.pkTs || p.t0 || t2) > 3600e3).length; await E2.drive(t2, f2);
+    T("1.14: …the 5-minute pause survives the object leaving memory (a new instance with " + st2 + " stalled positions, " + Math.round((t2 - E.load(now).rm) / 1000) + " s after the last ask, asks nothing): " + f2.n, st2 === 2 && f2.n === 0);
+    const f3 = mkF(null, { down: 1 }); await E2.drive(E.load(now).rm + 301000, f3); T("1.14: …and after the 5 minutes it asks again: " + f3.n, f3.n >= 1); }
+}
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);
