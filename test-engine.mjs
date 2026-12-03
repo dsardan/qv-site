@@ -337,45 +337,76 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
     rF = await EF.fetch(new Request("https://e/engine/sync", { method: "POST", headers: { "x-qv-seats": "1" }, body: JSON.stringify({ positions: [mkP(10), mkP(11)], plan: plan12 }) })); const jF = await rF.json();
     T("1.6: Cloudflare refuses a write → the sync still answers 200, the engine is LOCAL until the reset and names the refusal (1.5: the request failed)", rF.status === 200 && jF.ok && jF.budget.local === true && jF.budget.by === "rows" && /rows written/.test(jF.budget.err) && +rF.headers.get("x-qv-local-until") > Date.now() && jF.positions.length === 2); }
   localReset(); seatsReset(); }
-// 13) engine 1.7 — the owner's stop while the phone is away (owner 3.12 08:54 «Ок»): follows the peak keeping his room, only tighter, only after 3 silent minutes
+// 13) engine 1.7 — the owner's stop while the phone is away (owner 3.12 08:54 «Ок»; reworked after the review by two specialists): after 3 silent minutes the server
+//     takes the stop over from the peak AT THAT MOMENT; every new peak moves it on by the same amount; only tighter; only for phones that announce the rule (ot = 1)
 { const t13 = Date.parse("2026-12-03T09:00:00Z"), M3 = 3 * 60000, PO = (o) => Object.assign({ id: "SOL-USD|1|1", book: "strict", tk: "SOL-USD", side: 1, qty: 3, entry: 150, stop: 145.5, own: 1, ownTs: t13 - 1000 }, o);
-  const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; await E.sync({ positions: [PO({})] }, t13); const p = E.cached()[0];
+  const SY = (E, pos, now, x) => E.sync(Object.assign({ positions: pos, ot: 1 }, x || {}), now);
+  const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; await SY(E, [PO({})], t13); const p = E.cached()[0];
   E.check(p, 152, t13 + 60000); E.check(p, 153, t13 + M3 - 1000);
-  T("1.7: the phone is here (last sync under 3 min ago): +2 % — the owner's stop is NOT moved by the server", p.stop === 145.5 && p.pk === 153 && !p.osv);
+  T("1.7: the phone is here (last sync under 3 min ago): +2 % — the owner's stop is NOT moved by the server", p.stop === 145.5 && p.pk === 153 && !p.osv && !p._aw);
   E.check(p, 152.5, t13 + M3 + 1000);
-  T("1.7: 3 minutes of silence → the stop catches up with the peak made since the phone was last here: 145.5 + (153 − 150) = 148.5, room 4.5 kept", Math.abs(p.stop - 148.5) < 1e-9 && p.osv === 1 && Math.abs((p.pk - p.stop) - 4.5) < 1e-9);
+  T("1.7: 3 minutes of silence → take-over at the peak 153; what the price did before is NOT credited: the stop stays 145.5 (the first version jumped to 148.5)", p.stop === 145.5 && p._aw === 1 && p._opk === 153 && !p.osv);
   E.check(p, 156, t13 + M3 + 60000);
-  T("1.7: a new peak 156 while away → stop 151.5 (the same 4.5 below the peak)", Math.abs(p.stop - 151.5) < 1e-9 && Math.abs(E.allPos()[0].stop - 151.5) < 1e-9);
-  E.check(p, 154, t13 + M3 + 120000); T("1.7: a pullback above the stop moves nothing", Math.abs(p.stop - 151.5) < 1e-9 && E.cached().length === 1);
-  let s13 = await E.sync({ positions: [PO({ stop: 147 })] }, t13 + M3 + 180000);
-  T("1.7: the phone is back with its own (looser) stop 147, no new edit → the server's tighter 151.5 stays, marked as the server's", Math.abs(s13.positions[0].stop - 151.5) < 1e-9 && s13.positions[0].osv === 1);
-  E.check(E.cached()[0], 157, t13 + M3 + 200000); T("1.7: the phone is here again → the server stops trailing (peak 157, stop still 151.5)", Math.abs(E.cached()[0].stop - 151.5) < 1e-9 && E.cached()[0].pk === 157);
-  const c13 = E.check(E.cached()[0], 151.4, t13 + M3 + 210000);
-  T("1.7: price through that stop → closed at 151.5 with why «own_trail» (+1.5 on entry 150 instead of −4.5 at the untouched 145.5)", !!c13 && c13.why === "own_trail" && Math.abs(c13.px - 151.5) < 1e-9 && c13.own === 1 && c13.net > 0);
+  T("1.7: a new peak 156 while away → the stop moves on by the same 3: 148.5 (the distance at the take-over, 7.5, kept)", Math.abs(p.stop - 148.5) < 1e-9 && p.osv === 1 && Math.abs((p.pk - p.stop) - 7.5) < 1e-9 && Math.abs(E.allPos()[0].stop - 148.5) < 1e-9);
+  E.check(p, 154, t13 + M3 + 120000); T("1.7: a pullback above the stop moves nothing", Math.abs(p.stop - 148.5) < 1e-9 && E.cached().length === 1);
+  E.check(p, 157, t13 + M3 + 150000); T("1.7: the next peak 157 → 149.5", Math.abs(p.stop - 149.5) < 1e-9);
+  let s13 = await SY(E, [PO({ stop: 147 })], t13 + M3 + 180000);
+  T("1.7: the phone is back with its own (looser) stop 147, no new edit → the server's tighter 149.5 stays, marked as the server's; the take-over ends", Math.abs(s13.positions[0].stop - 149.5) < 1e-9 && s13.positions[0].osv === 1 && !E.cached()[0]._aw && s13.positions[0].opk === undefined && s13.ot === 1);
+  E.check(E.cached()[0], 158, t13 + M3 + 200000); T("1.7: the phone is here again → the server does not trail (peak 158, stop still 149.5)", Math.abs(E.cached()[0].stop - 149.5) < 1e-9 && E.cached()[0].pk === 158);
+  const c13 = E.check(E.cached()[0], 149.4, t13 + M3 + 210000);
+  T("1.7: price through that stop → closed at 149.5 with why «own_trail», carrying the owner's mark the server held (−0.5 on entry 150 instead of −4.5 at the untouched 145.5)", !!c13 && c13.why === "own_trail" && Math.abs(c13.px - 149.5) < 1e-9 && c13.own === 1 && c13.ownTs === t13 - 1000);
   // the owner's next edit beats the server's trailing; a tighter phone stop clears the mark
-  const E2 = new QVEngine(ctxOf(), {}); E2.seatsN = 1; await E2.sync({ positions: [PO({})] }, t13); E2.check(E2.cached()[0], 156, t13 + M3 + 1000);
-  s13 = await E2.sync({ positions: [PO({ stop: 146, ownTs: t13 + M3 + 5000 })] }, t13 + M3 + 6000);
-  T("1.7: the owner edits his stop after the server trailed (151.5 → 146, a NEW edit) → taken exactly, the server's mark is cleared", s13.positions[0].stop === 146 && !s13.positions[0].osv && s13.positions[0].opk === 156);
-  E2.check(E2.cached()[0], 158, t13 + 2 * M3 + 10000); s13 = await E2.sync({ positions: [PO({ stop: 149.5, ownTs: t13 + M3 + 5000 })] }, t13 + 2 * M3 + 20000);
+  const E2 = new QVEngine(ctxOf(), {}); E2.seatsN = 1; await SY(E2, [PO({})], t13); E2.check(E2.cached()[0], 152, t13 + M3 + 1000); E2.check(E2.cached()[0], 156, t13 + M3 + 2000);
+  s13 = await SY(E2, [PO({ stop: 146, ownTs: t13 + M3 + 5000 })], t13 + M3 + 6000);
+  T("1.7: the owner edits his stop after the server trailed (149.5 → 146, a NEW edit) → taken exactly, the server's mark is cleared", s13.positions[0].stop === 146 && !s13.positions[0].osv);
+  E2.check(E2.cached()[0], 157, t13 + 2 * M3 + 10000); E2.check(E2.cached()[0], 159, t13 + 2 * M3 + 11000); s13 = await SY(E2, [PO({ stop: 149.5, ownTs: t13 + M3 + 5000 })], t13 + 2 * M3 + 20000);
   T("1.7: away again → 148; the phone returns with a TIGHTER stop 149.5 → the phone's stop, no server mark", s13.positions[0].stop === 149.5 && !s13.positions[0].osv);
-  // short side, and positions without the owner's mark are untouched by this rule
-  const E3 = new QVEngine(ctxOf(), {}); E3.seatsN = 1; await E3.sync({ positions: [{ id: "BTC-USD|2|-1", book: "strict", tk: "BTC-USD", side: -1, qty: 0.01, entry: 100000, stop: 103000, own: 1, ownTs: t13 - 1000 }, { id: "ETH-USD|3|1", book: "strict", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, stop: 2950 }] }, t13);
-  const sh = E3.cached()[0], au = E3.cached()[1]; E3.check(sh, 98000, t13 + M3 + 1000); E3.check(au, 3010, t13 + M3 + 1000);
-  T("1.7: short: price 98 000 while away → stop 103 000 − 2 000 = 101 000 (never up)", Math.abs(sh.stop - 101000) < 1e-6 && sh.osv === 1);
-  E3.check(sh, 99500, t13 + M3 + 2000); T("1.7: short: a bounce moves nothing", Math.abs(sh.stop - 101000) < 1e-6);
-  T("1.7: a position without the owner's mark keeps the usual step (no opk / osv)", au.stop === 2950 && au.opk === undefined && au.osv === undefined);
-  // never looser, whatever the order of prices
-  { let s = 11; const rnd = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }; const E4 = new QVEngine(ctxOf(), {}); E4.seatsN = 1; await E4.sync({ positions: [PO({})] }, t13); const q = E4.cached()[0]; let prev = q.stop, loose = 0, room = 1e9, px = 150;
-    for (let i = 0; i < 4000 && E4.cached().length; i++) { px = Math.max(146, px + (rnd() - 0.48) * 0.4); E4.check(q, px, t13 + M3 + 1000 + i * 1000); if (q.stop < prev - 1e-9) loose++; prev = q.stop; room = Math.min(room, q.pk - q.stop); }
-    T("1.7: 4 000 random prices while away: the stop never moved back and the room never shrank below the owner's 4.5", loose === 0 && room > 4.5 - 1e-6); }
-  { const E6 = new QVEngine(ctxOf(), {}); E6.seatsN = 1; await E6.sync({ positions: [PO({})] }, t13); E6.check(E6.cached()[0], 152, t13 + 30000); await E6.sync({ positions: [PO({})] }, t13 + 60000);
-    E6.check(E6.cached()[0], 152.5, t13 + 60000 + M3 + 1000);
-    T("1.7: the catch-up counts from the phone's LAST sync (peak 152 then) — 145.5 + 0.5 = 146, not from the first one (148)", Math.abs(E6.cached()[0].stop - 146) < 1e-9);
-    const q6 = E6.cached()[0]; q6.opk = q6.pk + 5; E6.check(q6, 152.4, t13 + 60000 + M3 + 2000); T("1.7: a reference above the peak (damaged row) never moves the stop back", Math.abs(q6.stop - 146) < 1e-9);
-    const E7b = new QVEngine(ctxOf(), {}); E7b.seatsN = 1; await E7b.sync({ positions: [PO({})] }, t13); const w7 = E7b.budget().rows;
-    for (let i = 1; i <= 50; i++) { E7b.check(E7b.cached()[0], 150 + i * 0.01, t13 + i * 30000 - 5000); await E7b.sync({ positions: [PO({})] }, t13 + i * 30000); }
-    T("1.7: 50 syncs while the peak creeps (the reference peak changes every time) write " + (E7b.budget().rows - w7) + " rows, not 50", E7b.budget().rows - w7 <= 12 && E7b.cached()[0].opk === 150.5); }
-  // rows: a creeping peak is written by the 0.1 % rule, not on every tick
-  { const E5 = new QVEngine(ctxOf(), {}); E5.seatsN = 1; await E5.sync({ positions: [PO({})] }, t13); const q = E5.cached()[0], w0 = E5.budget().rows; for (let i = 1; i <= 600; i++) E5.check(q, 150 + i * 0.005, t13 + M3 + i * 1000);
-    T("1.7: 600 ticks of a creeping peak (+2 %) write " + (E5.budget().rows - w0) + " rows", E5.budget().rows - w0 <= 25 && Math.abs(q.stop - (145.5 + 3)) < 1e-6); } }
+  // short side; positions without the owner's mark are untouched by this rule
+  const E3 = new QVEngine(ctxOf(), {}); E3.seatsN = 1; await SY(E3, [{ id: "BTC-USD|2|-1", book: "strict", tk: "BTC-USD", side: -1, qty: 0.01, entry: 100000, stop: 103000, own: 1, ownTs: t13 - 1000 }, { id: "ETH-USD|3|1", book: "strict", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, stop: 2950 }], t13);
+  const sh = E3.cached()[0], au = E3.cached()[1]; E3.check(sh, 99000, t13 + M3 + 1000); E3.check(sh, 98000, t13 + M3 + 2000); E3.check(au, 3010, t13 + M3 + 1000);
+  T("1.7: short: take-over at 99 000, then 98 000 → stop 103 000 − 1 000 = 102 000 (never up)", Math.abs(sh.stop - 102000) < 1e-6 && sh.osv === 1);
+  E3.check(sh, 99500, t13 + M3 + 3000); T("1.7: short: a bounce moves nothing", Math.abs(sh.stop - 102000) < 1e-6);
+  T("1.7: a position without the owner's mark keeps the usual step (no take-over fields)", au.stop === 2950 && au._aw === undefined && au.osv === undefined);
+  // a phone that does not announce the rule (15.12.989): the owner's stop is only executed, as in 1.6
+  const E9 = new QVEngine(ctxOf(), {}); E9.seatsN = 1; await E9.sync({ positions: [PO({})] }, t13); E9.check(E9.cached()[0], 152, t13 + M3 + 1000); E9.check(E9.cached()[0], 158, t13 + M3 + 2000);
+  const c9 = E9.check(E9.cached()[0], 145.4, t13 + M3 + 3000);
+  T("1.7: a phone that does not say ot = 1 (15.12.989 would apply «own_trail» even after an offline edit) → no trailing: stop 145.5, closed there with why «stop»", !!c9 && c9.why === "stop" && c9.px === 145.5 && E9.state(t13).ot === 0);
+  // review, both specialists (proven on the first version): the server had seen no price before the phone went silent
+  const EA = new QVEngine(ctxOf(), {}); EA.seatsN = 1; await SY(EA, [PO({ entry: 100, stop: 147 })], t13); const qa = EA.cached()[0];
+  const cA = EA.check(qa, 150.5, t13 + M3 + 1000);
+  T("1.7: entry 100, market 150.5, owner's stop 147, no server price before the silence → NO jump and no close (the first version: stop 197.5, «closed» there above the market)", cA === null && qa.stop === 147 && qa.pk === 150.5 && EA.cached().length === 1);
+  EA.check(qa, 151, t13 + M3 + 2000); T("1.7: …then every new peak counts: 151 → 147.5", Math.abs(qa.stop - 147.5) < 1e-9);
+  { const EG = new QVEngine(ctxOf(), {}); EG.seatsN = 1; await SY(EG, [PO({})], t13); const g = EG.cached()[0]; EG.check(g, 152, t13 + M3 + 1000); g._opk = g.pk + 5; EG.check(g, 152.5, t13 + M3 + 2000);
+    T("1.7: a damaged reference ABOVE the peak never moves the stop back", g.stop === 145.5 && g._opk === 152.5);
+    g._opk = g.pk - 50; const cG = EG.check(g, 153, t13 + M3 + 3000);
+    T("1.7: a damaged reference far BELOW the peak never puts the stop through the price (no jump, no close)", cG === null && g.stop === 145.5 && EG.cached().length === 1); }
+  // review: a peak, then a fall, all inside the silent 3 minutes
+  const EB2 = new QVEngine(ctxOf(), {}); EB2.seatsN = 1; await SY(EB2, [PO({})], t13); const qb = EB2.cached()[0]; EB2.check(qb, 153, t13 + 60000);
+  const cB = EB2.check(qb, 147, t13 + M3 + 1000);
+  T("1.7: peak 153 a minute after the last sync, price 147 at 3 min 1 s → nothing: the stop stays 145.5, the position is open (the first version «filled» at 148.5 with the market at 147)", cB === null && qb.stop === 145.5 && EB2.cached().length === 1);
+  // review: an eviction while the server holds the stop
+  { const ctxR = ctxOf(), ER = new QVEngine(ctxR, {}); ER.seatsN = 1; await SY(ER, [PO({})], t13); const q = ER.cached()[0]; ER.check(q, 152, t13 + M3 + 1000); ER.check(q, 156, t13 + M3 + 2000); ER.flush(t13 + M3 + 3000, true); ER.saveHb(t13 + M3 + 3000, true);
+    const ER2 = new QVEngine(ctxR, {}); const q2 = ER2.cached()[0], d0 = q2.stop; const cR = ER2.check(q2, 155, t13 + M3 + 10000);
+    T("1.7: restart while the server holds the stop (149.5): the new object knows the phone is away and its build, takes over again at the stored peak — no jump, no close at 155", cR === null && Math.abs(d0 - 149.5) < 1e-9 && q2.stop === d0 && q2.osv === 1 && ER2.state(t13 + M3 + 10000).ot === 1 && q2._opk === 156);
+    ER2.check(q2, 157, t13 + M3 + 11000); T("1.7: …and goes on from there: peak 157 → 150.5", Math.abs(q2.stop - 150.5) < 1e-9); }
+  // invariants over random prices: never looser, the distance to the peak after the take-over is constant, a close is never above the price of the tick before
+  { let s = 11; const rnd = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; }; let loose = 0, drift = 0, above = 0, closes = 0, moved = 0;
+    for (let run = 0; run < 40; run++) { const E4 = new QVEngine(ctxOf(), {}); E4.seatsN = 1; await SY(E4, [PO({})], t13); const q = E4.cached()[0]; let prev = q.stop, px = 150, last = px, room = null;
+      for (let i = 0; i < 400; i++) { last = px; px = Math.max(140, px + (rnd() - (run % 3 === 0 ? 0.47 : 0.53)) * 0.6); const now = t13 + (run % 2 ? M3 + 1000 : 60000) + i * 1000, c = E4.check(q, px, now);
+        if (q.stop < prev - 1e-9) loose++; if (q.stop > prev + 1e-9) moved++; prev = q.stop;
+        if (c) { closes++; if (c.px > last + 1e-9) above++; break; }
+        if (q._aw) { if (room === null) room = q.pk - q.stop; else if (Math.abs((q.pk - q.stop) - room) > 1e-6) drift++; } } }
+    T("1.7: 40 random price paths (half of them starting away): stop never back (" + loose + "), distance to the peak constant after the take-over (" + drift + " drifts), no close above the previous price (" + above + " of " + closes + " closes), the stop did move (" + moved + ")", loose === 0 && drift === 0 && above === 0 && closes > 5 && moved > 50); }
+  // rows: a creeping peak is written by the 0.1 % rule; a phone that trails the stop itself does not cost a row per sync (the distance derived from the stop changed every time)
+  { const E5 = new QVEngine(ctxOf(), {}); E5.seatsN = 1; await SY(E5, [PO({})], t13); const q = E5.cached()[0], w0 = E5.budget().rows; for (let i = 1; i <= 600; i++) E5.check(q, 150 + i * 0.005, t13 + M3 + i * 1000);
+    T("1.7: 600 ticks of a creeping peak (+2 %) while away write " + (E5.budget().rows - w0) + " rows", E5.budget().rows - w0 <= 25 && Math.abs(q.stop - (145.5 + 3 - 0.005)) < 1e-6);
+    const E7b = new QVEngine(ctxOf(), {}); E7b.seatsN = 1; await SY(E7b, [PO({})], t13); const w7 = E7b.budget().rows;
+    for (let i = 1; i <= 50; i++) await SY(E7b, [PO({ stop: 145.5 + i * 0.01 })], t13 + i * 30000);
+    T("1.7: 50 syncs in which the PHONE moves the stop 0.007 % each time write " + (E7b.budget().rows - w7) + " rows, not 50 (the answer has the exact stop 146.0)", E7b.budget().rows - w7 <= 12 && Math.abs(E7b.cached()[0].stop - 146) < 1e-9); }
+  // the owner's mark when the phone's clock runs ahead (review): an older packet whose mark is also in the server's future no longer wins
+  { const EC = new QVEngine(ctxOf(), {}); EC.seatsN = 1; const A5 = 5 * 60000; await SY(EC, [PO({ stop: 149, ownTs: t13 + A5 - 60000 })], t13); let sC = await SY(EC, [PO({ stop: 153 - 3, ownTs: t13 + A5 + 10000 })], t13 + 10000);
+    sC = await SY(EC, [PO({ stop: 145, ownTs: t13 + A5 - 60000 })], t13 + 40000);
+    T("1.7: phone clock 5 min ahead; a late packet with the OLDER mark and a looser stop (145) arrives after the newer edit (150) → ignored (1.6 took it: 150 → 145)", sC.positions[0].stop === 150 && sC.positions[0].ownTs === t13 + A5 + 10000);
+    sC = await SY(EC, [PO({ stop: 146, ownTs: t13 + 70000 })], t13 + 71000);
+    T("1.7: …the clock is corrected and the owner edits again (a mark that is not in the server's future) → taken", sC.positions[0].stop === 146 && sC.positions[0].ownTs === t13 + 70000); } }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);

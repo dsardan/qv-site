@@ -30,10 +30,14 @@ export const ENGINE_VERSION = "1.7";
 // older mark never replaces a newer one, a mark without a valid stop is ignored; the server never loosens a strict stop by its own break-even step; an id
 // reused by a new position inherits nothing and is not blocked by the old position's close.
 // 1.7 (owner 3.12 08:54 «Ок» to «only tighter, only while the phone is silent for more than 3 minutes»): a position whose stop the owner set himself had no
-// trailing at all while the phone was away (the server executes his stop, the phone moves it by its «owner's room» rule). Now, while the phone has not
-// synced for AWAY_MS, the server moves that stop on exactly as far as the peak has moved on since the phone was last here (opk) — the distance between
-// his stop and the peak (his room) stays, the stop never loosens. A close by such a stop is «own_trail». When the phone is back it trails again itself;
-// the tighter stop stays (osv = 1) until the phone sends a tighter one or the owner edits his stop (his edit is taken exactly, as before).
+// trailing at all while the phone was away (the server executes his stop, the phone moves it by its «owner's room» rule). Now, when the phone has not synced
+// for AWAY_MS, the server TAKES OVER: from the peak at that moment on, every new peak moves his stop on by the same amount — the distance between the stop
+// and the peak at the take-over stays, the stop never loosens and never passes the price. Nothing that happened before the take-over is credited (review by
+// two specialists 3.12: a reference peak kept from the last sync credited the whole move since the entry when the server had seen no price yet, and filled
+// above the market). The reference lives in memory only. A close by a stop the server moved is «own_trail» and carries the owner's mark (ownTs) the server
+// held, so the phone can tell whether its own newer edit had arrived. When the phone is back it trails again itself; the tighter stop stays (osv = 1) until the
+// phone sends a tighter one or the owner edits his stop (taken exactly, as before). Only for phones that announce the rule (ot = 1 in the sync, 15.12.990+):
+// 15.12.989 would apply an «own_trail» close even when the owner had edited his stop offline.
 const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
 const HB_MS = 60000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
 const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss]);
@@ -123,7 +127,7 @@ export function rank(C) { const gr = g => g === "A" ? 0 : (g === "B" ? 1 : 2); r
 // --- one user's engine
 const UPSERT = "INSERT INTO meta (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
 const noTmp = (k, v) => (k[0] === "_" ? undefined : v);                                                     // «_…» fields live in memory only
-const coreOf = (p) => JSON.stringify(p, (k, v) => (k[0] === "_" || k === "last" || k === "pk" || k === "pkTs" || k === "opk" || k === "stop") ? undefined : v);   // what must be on disk at once (the stop: see far())
+const coreOf = (p) => JSON.stringify(p, (k, v) => (k[0] === "_" || k === "last" || k === "pk" || k === "pkTs" || k === "stop" || k === "sp") ? undefined : v);   // what must be on disk at once (the stop, and the distance derived from it: see far())
 const sameDeal = (a, b) => !!a && !!b && a.tk === b.tk && a.side === b.side && Math.abs(a.entry - b.entry) <= 1e-9 * Math.max(1, Math.abs(b.entry));   // one id, one position: ticker, side, entry
 const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
 const envNum = (env, k, def, cap) => { const e = +(env && env[k]); return Math.min(e > 0 && isFinite(e) ? e : def, cap); };   // 1.6: a missing / non-numeric / ≤ 0 setting → the default; never above the cap
@@ -218,20 +222,23 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
       let o = old[p.id]; if (o && !sameDeal(o, p)) { this.drop(p.id); o = null; }                       // 1.6: the id is reused by a new position → nothing of the old one is inherited
       if (o) { const pk = p.side * (o.pk - p.pk) > 0 ? o.pk : p.pk, pk0 = o.pk, ts0 = o.ts, oTs = o.ownTs || 0;
         // the owner's edit: a mark strictly newer than the one held (both from the phone's clock); a held mark from a clock that ran ahead gives way to any other mark
-        const edit = p.own === 1 && (p.ownTs > oTs || (oTs > now + 60000 && p.ownTs !== oTs));
+        // (1.7: …and only to a mark that itself is not in the server's future — an older packet of a phone whose clock runs ahead no longer wins)
+        const edit = p.own === 1 && (p.ownTs > oTs || (oTs > now + 60000 && p.ownTs !== oTs && p.ownTs <= now + 60000));
         const stop = (!edit && p.side * (o.stop - p.stop) > 0) ? o.stop : p.stop;                       // otherwise a stop is never loosened
         const be = (o.be || p.be) ? 1 : 0, own = (o.own === 1 || p.own === 1) ? 1 : 0, ownTs = edit ? p.ownTs : oTs;   // an owner's position stays one until it is closed; an older mark never replaces a newer one
         const srvKept = stop !== p.stop;                                                                 // the server's tighter stop stays in force
-        Object.assign(o, p, { pk, stop, be }); if (own) { o.own = 1; o.ownTs = ownTs || p.ownTs || 0; o.opk = pk; if (!srvKept) delete o.osv; } else { delete o.own; delete o.ownTs; delete o.opk; delete o.osv; }   // 1.7: opk = the peak when the phone was last here
+        Object.assign(o, p, { pk, stop, be }); delete o._aw; delete o._opk; delete o.opk;                 // 1.7: the phone is here — the server's take-over ends
+        if (own) { o.own = 1; o.ownTs = ownTs || p.ownTs || 0; if (!srvKept) delete o.osv; } else { delete o.own; delete o.ownTs; delete o.osv; }
         if (nots && p.book !== "strict") o.ts = ts0;
         if (coreOf(o) !== this.savedCore.get(o.id) || this.far(o)) this.save(o);                         // on disk only what changed (1.5 rewrote every position on every sync)
         else if (o.stop !== this.savedStop.get(o.id)) o._d = 2; else if (o.pk !== pk0 && !o._d) o._d = 1; }   // a phone's trailing stop creeping by less than 0.1 %: with the next flush, like the server's own
-      else { if (p.own === 1) p.opk = p.pk; this.cached().push(p); this.save(p); old[p.id] = p; }                                      // (the same id twice in one payload → one position, not two)
+      else { this.cached().push(p); this.save(p); old[p.id] = p; }                                      // (the same id twice in one payload → one position, not two)
       keep.add(p.id); });
     this.cached().slice().forEach(p => { if (!keep.has(p.id)) this.drop(p.id); });                       // the phone closed it
     this.flush(now);
     const en = body.enabled === false ? 0 : 1; if (en !== this.enabled() || !this.enSet) { this.en = en; this.enSet = true; this.m("enabled", en); }
     const B = this.budget(); this.hb.lastSync = now; this.hb.wait = B.local ? 1 : 0;                      // the phone is here: the copy is fresh again
+    this.hb.ot = body.ot === 1 ? 1 : 0;                                                                  // 1.7: this phone's build knows «own_trail» (15.12.990+)
     if (!en) { this.stopStream("switched off on the phone"); this.wakeAt = 0; if (this.ctx.storage.deleteAlarm) { try { this.rows(1); await this.ctx.storage.deleteAlarm(); } catch (e) {} } }
     else if (!B.local && (this.cached().length || body.plan)) { const a = await this.ctx.storage.getAlarm(); if (!a || a > now + 60000) await this.setAlarm(now + 1000); }   // also replaces the wake-up set while local
     return this.state(now);
@@ -239,7 +246,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
 
   state(now) { now = now || Date.now(); const h = this.load(now);
     return { ok: true, v: ENGINE_VERSION, now, positions: this.cached().map(p => JSON.parse(JSON.stringify(p, noTmp))), closes: [...this.closedMap().values()],
-             lastTick: h.lastTick || 0, lastPrices: h.lastPrices || 0, ticks: h.ticks || 0, lastSync: h.lastSync || 0, enabled: this.enabled(), tickMs: this.tickMs(this.budget()),
+             lastTick: h.lastTick || 0, lastPrices: h.lastPrices || 0, ticks: h.ticks || 0, lastSync: h.lastSync || 0, enabled: this.enabled(), ot: h.ot === 1 ? 1 : 0, tickMs: this.tickMs(this.budget()),
              budget: this.budget(), stream: { on: !!this.ws, syms: this.wsSyms || "", lastMsgAgoMs: this.wsLast ? now - this.wsLast : null, msgs: this.wsMsgs || 0, opens: h.wsOpens || 0, closes: h.streamCloses || 0 }, win: this.win(now), drive: this.driveD || null };
   }
 
@@ -258,14 +265,17 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   check(p, px, now) {   // one price for one position: same step as the app; returns the close or null
     if (p.book === "strict") p.ts = 1e15; const pk0 = p.pk, st0 = p.stop, be0 = p.be; let X;
     if (p.own === 1) { if (p.side * (px - p.pk) > 0) p.pk = px;                                       // 1.5: the owner's stop is executed; while the phone is here the phone moves it and sends it
-      if (now - ((this.hb || this.load(now)).lastSync || 0) > AWAY_MS) {                              // 1.7: the phone is silent → the stop follows the peak, keeping the owner's room; only tighter
-        if (!(p.opk > 0)) p.opk = pk0; const d = p.pk - p.opk; if (p.side * d > 0) { p.stop = +(p.stop + d).toPrecision(12); p.opk = p.pk; p.osv = 1; } }
+      const h = this.hb || this.load(now);
+      if (h.ot === 1 && now - (h.lastSync || 0) > AWAY_MS) {                                          // 1.7: the phone is silent (and its build knows this rule) → the server takes the stop over
+        if (!p._aw) { p._aw = 1; p._opk = p.pk; }                                                     // take-over: the reference is the peak now, this price included — nothing earlier is credited
+        const d = p.pk - p._opk; if (d !== 0) { const ns = +(p.stop + d).toPrecision(12); if (p.side * (ns - p.stop) > 0 && p.side * (px - ns) > 0) { p.stop = ns; p.osv = 1; } p._opk = p.pk; } }   // only tighter, never through the price
+      else if (p._aw) { delete p._aw; delete p._opk; }
       X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: p.osv === 1 ? "own_trail" : "stop" } : (p.side * (px - p.tgt) >= 0 ? { px: p.tgt, why: "target" } : null); }
     else { X = step(p, px, now, p.fee);
       if (p.book === "strict" && p.side * (st0 - p.stop) > 0) { p.stop = st0;                         // 1.6: the server never loosens a strict stop (the break-even step did when the phone's stop was already tighter)
         X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: p.be ? "trail" : "stop" } : ((X && X.why !== "stop" && X.why !== "trail") ? X : null); } }
     p.last = px; if (p.pk !== pk0) p.pkTs = now;
-    if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat, stop0: st0, own: p.own === 1 ? 1 : 0 };
+    if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat, stop0: st0, own: p.own === 1 ? 1 : 0, ownTs: p.own === 1 ? (p.ownTs || 0) : 0 };   // ownTs: the owner's mark the server acted on
       this.putClosed(c, now); this.drop(p.id); return c; }
     // on disk at once: break-even and a stop that is 0.1 % of the entry away from the stored one; smaller moves and a new peak within 5 minutes
     if (p.be !== be0 || (p.stop !== st0 && this.far(p))) this.save(p);
