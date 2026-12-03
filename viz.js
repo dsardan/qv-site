@@ -1,4 +1,4 @@
-import { localUntil, localNote, seatCount } from "./engine.js";
+import { localUntil, localNote, seatsKnown } from "./engine.js";
 // viz.js — QuantView process visualisation site (owner 2.12 01:12 «сайт визуализации всех процессов… вход только с разрешённых mail-адресов,
 // таблица адресов в аппликации»). Host viz.<domain> (or /viz/ on the main host).
 // Who may enter: the e-mail proved by Cloudflare Access (one-time PIN to that address; JWT in Cf-Access-Jwt-Assertion, verified here against the
@@ -48,6 +48,7 @@ export async function accessEmail(req, env, fetcher, now) {
 
 const page = (title, body, code) => new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font:15px system-ui;background:#0b1220;color:#e5e7eb;display:grid;place-items:center;min-height:90vh;margin:0;padding:16px"><div style="max-width:420px;text-align:center"><h2 style="color:#22d3ee">QuantView</h2>${body}</div></body>`, { status: code, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
 
+const VIZ_CACHE_MS = 10000; let vizCache = null; export function vizCacheReset() { vizCache = null; }
 // ---- the site: viz.<domain>/ (or /viz/ on any host)
 export async function vizSite(req, env, url, fetcher) {
   const who = await accessEmail(req, env, fetcher);
@@ -60,8 +61,12 @@ export async function vizSite(req, env, url, fetcher) {
   if (path === "/api/state") {
     if (!/^[a-f0-9]{32}$/.test(cfg.token || "") || !env.QV_ENGINE) return J({ ok: false, error: "no_data_source" }, 503);
     const lu = localUntil(cfg.token, Date.now()); if (lu) return J({ ok: false, error: "budget_local", until: lu }, 429);   // engine 1.5: local — no Durable Object request
-    const r = localNote(cfg.token, await env.QV_ENGINE.get(env.QV_ENGINE.idFromName(cfg.token)).fetch(new Request("https://e/engine/vizstate", { headers: { "x-qv-seats": String(seatCount()) } })), Date.now());
-    const h = new Headers(r.headers); h.set("Cache-Control", "no-store"); return new Response(r.body, { status: r.status, headers: h });
+    /* engine 1.6: the page asks every 15 s and up to 5 people may watch — one answer of the engine serves them all for 10 s (the phone sends a new snapshot every 15 s) */
+    if (vizCache && vizCache.t === cfg.token && Date.now() - vizCache.at < VIZ_CACHE_MS && Date.now() >= vizCache.at) return J(JSON.parse(vizCache.body));
+    const sc = await seatsKnown(env, Date.now());   // engine 1.6: the seat list is read here too (0 = not known → nothing is told to the engine)
+    const r = localNote(cfg.token, await env.QV_ENGINE.get(env.QV_ENGINE.idFromName(cfg.token)).fetch(new Request("https://e/engine/vizstate", { headers: sc ? { "x-qv-seats": String(sc) } : {} })), Date.now());
+    const h = new Headers(r.headers); h.set("Cache-Control", "no-store"); const txt = await r.text(); if (r.status === 200) vizCache = { t: cfg.token, at: Date.now(), body: txt };
+    return new Response(txt, { status: r.status, headers: h });
   }
   if (path === "/api/me") return J({ ok: true, email: who.email });
   if (!env.ASSETS) return page("QuantView", "<p>assets missing</p>", 500);

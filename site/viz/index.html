@@ -72,7 +72,7 @@ function render(D){ const S=D.snap; if(!S){ $("#m").innerHTML='<section class="e
   <section><h2>Журнал приложения (последние 60)</h2><div class="log">${(S.log||[]).slice().reverse().map(esc).join("\n")}</div></section>`;
   $("#m").innerHTML=h; }
 async function tick(){ try{ const r=await fetch("api/state",{cache:"no-store"}); if(r.status===401||r.status===403){ location.reload(); return; } const j=await r.json(); if(j&&j.ok!==false) render(j); else $("#m").innerHTML='<section class="err">'+esc((j&&j.error)||"нет данных")+'</section>'; }catch(e){ $("#hdr").textContent="нет связи с сервером · повтор…"; } }
-tick(); setInterval(tick,5000);
+tick(); setInterval(tick,15000);   /* engine 1.6: every request is counted against the free daily limit; the phone sends a new snapshot every 15 s */
 </script>
 </body>
 </html>

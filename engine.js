@@ -5,20 +5,33 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.5";
+export const ENGINE_VERSION = "1.6";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
 // reconnects the stream, polls stocks, REST fallback for crypto when the stream is down; entries toward the goal every 30 s.
 // 1.5 (owner 3.12 05:30 «Сделай чтобы не расходовал сверх лимита, переходил на локальный»): the engine never spends the account's free daily limit.
 // Every seat has a share of the daily budget (budget ÷ registered seats; the budget is at most 95 % of Cloudflare's 100 000 Durable Object requests a day).
-// At 85 % of its share the price stream closes, at 95 % the ticks slow to 30 s, at 100 % the engine is LOCAL until the limit resets (00:00 UTC):
+// (1.5: at 85 % the price stream closed, at 95 % the ticks slowed — 1.6 turned the order round, see below.) At 100 % the engine is LOCAL until the limit resets (00:00 UTC):
 // no ticks, no stream, and the Worker refuses every request of that seat without touching the Durable Object. The answer that crosses the line is a
 // complete sync and says «local until …»; the phone keeps its own stops and sends nothing until then. After the reset the engine resumes on the phone's
 // first sync — or by its own wake-up a minute later when the phone is away.
 // Also 1.5: the owner's stop edit on the phone (own = 1 with a newer ownTs) is taken exactly, also when it is WIDER (never beyond 4 %), and the server does
 // not move the stop of such a position by itself: the phone moves it by its owner's-room rule and sends it. 1.0–1.4 kept the tighter old stop and closed there.
-const DAY_LIMIT = 100000, LOCAL_WAKE_MS = 60000;
+// 1.6 (review by two specialists 3.12, owner «Да, вторую»): 1.5 metered only the requests. Cloudflare's free plan has two more daily limits a Durable Object
+// spends: SQLite rows written (100 000; every setAlarm is one row) and duration (13 000 GB-s; an open price stream is billed for every second). 1.5 rewrote
+// every position on every sync and every tick and three meta rows per tick. Now: every list lives in memory, a row is written only when it changed (a moved
+// stop at once when it moved 0.1 %, otherwise within a minute; a new peak within 5 minutes; the heartbeat and the counters once a minute), and the three
+// limits are metered together — the fullest one decides the tier: 85 % → ticks every 30 s, no new entries, less on disk; 95 % (duration 90 %) → the price
+// stream closes; 100 % → LOCAL until 00:00 UTC. Local mode: the phone's sync that finds the engine local is still served in full (closes, server opens,
+// «local until», the server's clock) — the line is usually crossed by a tick, not by a sync; the counters are written at every tier change so an eviction
+// cannot forget «local»; after the reset the engine waits for the phone, and only 10 minutes later wakes by itself — stops only, no new entries, until the
+// phone's first sync (its copy is hours old). «Off» on the phone reaches a local engine. The owner's stop: a mark is an edit only when strictly newer, an
+// older mark never replaces a newer one, a mark without a valid stop is ignored; the server never loosens a strict stop by its own break-even step; an id
+// reused by a new position inherits nothing and is not blocked by the old position's close.
+const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
+const HB_MS = 60000, FLUSH_STOP_MS = 60000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
+const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss]);
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
@@ -54,7 +67,7 @@ export function cleanPos(p) {
   const id = String(p.id || (book + "|" + tk + "|" + side)).slice(0, 80);
   const o = { id, book, tk, side, qty, entry, stop, tgt, sp, pk: +p.pk > 0 ? +p.pk : entry, be: p.be ? 1 : 0,
            ts: +p.ts > 0 ? +p.ts : Date.now(), fee: +p.feePct > 0 ? Math.min(2, +p.feePct) : 0.2, by: String(p.by || "").slice(0, 16) };
-  if (book === "strict" && p.own && +p.ownTs > 0) { o.own = 1; o.ownTs = +p.ownTs; }                         // 1.5: the owner set this stop himself
+  if (book === "strict" && p.own && +p.ownTs > 0 && +p.stop > 0) { o.own = 1; o.ownTs = +p.ownTs; }          // 1.5: the owner set this stop himself (1.6: only with a stop — a mark alone would take the 4 % cap as his)
   return o;
 }
 
@@ -103,63 +116,133 @@ export function cleanPlan(p) {
 export function rank(C) { const gr = g => g === "A" ? 0 : (g === "B" ? 1 : 2); return C.slice().sort((a, b) => (gr(a.grade) - gr(b.grade)) || (Math.abs(b.mv) - Math.abs(a.mv))); }
 
 // --- one user's engine
+const UPSERT = "INSERT INTO meta (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
+const noTmp = (k, v) => (k[0] === "_" ? undefined : v);                                                     // «_…» fields live in memory only
+const coreOf = (p) => JSON.stringify(p, (k, v) => (k[0] === "_" || k === "last" || k === "pk" || k === "pkTs") ? undefined : v);   // what must be on disk at once
+const sameDeal = (a, b) => !!a && !!b && a.tk === b.tk && a.side === b.side && Math.abs(a.entry - b.entry) <= 1e-9 * Math.max(1, Math.abs(b.entry));   // one id, one position: ticker, side, entry
+const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
+const envNum = (env, k, def, cap) => { const e = +(env && env[k]); return Math.min(e > 0 && isFinite(e) ? e : def, cap); };   // 1.6: a missing / non-numeric / ≤ 0 setting → the default; never above the cap
 export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite storage
   constructor(ctx, env) { this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS pos (id TEXT PRIMARY KEY, j TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS closed (id TEXT PRIMARY KEY, j TEXT NOT NULL, ts INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS vizh (ts INTEGER PRIMARY KEY, j TEXT NOT NULL)"); }
-  // --- visualisation: the phone's snapshot of all processes (owner 2.12 01:12) + a per-minute series for the charts (3 days)
-  vizPut(snap, now) { if (!snap || typeof snap !== "object") return { ok: false }; const txt = JSON.stringify(snap); if (txt.length > 900000) return { ok: false, why: "too_big" };
-    this.m("viz", txt); this.m("vizTs", now); const mk = Math.floor(now / 60000) * 60000, k = snap.kpi || {};
-    this.sql.exec("INSERT OR REPLACE INTO vizh (ts,j) VALUES (?,?)", mk, JSON.stringify({ s: k.strictEq, o: k.openEq, d: k.day, w: k.win, n: k.strictPos, no: k.openPos }));
-    this.sql.exec("DELETE FROM vizh WHERE ts<?", now - 3 * 864e5); return { ok: true, bytes: txt.length }; }
-  vizGet(now) { let snap = null; try { snap = JSON.parse(this.m("viz") || "null"); } catch (e) {}
-    const series = this.sql.exec("SELECT ts, j FROM vizh ORDER BY ts").toArray().map(r => Object.assign({ t: r.ts }, JSON.parse(r.j)));
-    return { ok: true, now, snapTs: +this.m("vizTs") || 0, snap, series, engine: this.state(now) }; }
-  m(k, v) { if (v === undefined) { const r = this.sql.exec("SELECT v FROM meta WHERE k=?", k).toArray()[0]; return r ? r.v : null; } this.sql.exec("INSERT OR REPLACE INTO meta (k,v) VALUES (?,?)", k, String(v)); }
-  allPos() { return this.sql.exec("SELECT j FROM pos").toArray().map(r => JSON.parse(r.j)); }
+
+  // --- 1.6 storage: every write is counted (Cloudflare bills rows written; its own figure when the cursor gives it), every list lives in memory
+  // A write Cloudflare refuses (a daily limit of the whole account is used — by this engine before 1.6, or by anything else in the account) does not break
+  // the answer: the rows share counts as used, the engine is local until the reset and says why (budget.err).
+  full(e) { try { const h = this.hb || this.load(Date.now()); h.err = String((e && e.message) || e).slice(0, 140); h.w = Math.max(h.w || 0, this.budget().rowsB); } catch (x) {} }
+  x(q, ...a) { let c; try { c = this.sql.exec(q, ...a); } catch (e) { this.full(e); return { toArray: () => [] }; } let n = /^\s*UPDATE/i.test(q) ? 1 : 2; try { if (typeof c.rowsWritten === "number") n = c.rowsWritten; } catch (e) {} this.rows(n); return c; }
+  rows(n) { if (!this.hb) this.load(Date.now()); this.hb.w = (this.hb.w || 0) + n; }
+  m(k, v) { if (v === undefined) { const r = this.sql.exec("SELECT v FROM meta WHERE k=?", k).toArray()[0]; return r ? r.v : null; } this.x(UPSERT, k, String(v)); }
+  allPos() { return this.sql.exec("SELECT j FROM pos").toArray().map(r => JSON.parse(r.j)); }           // straight from the table (tests, diagnostics)
+  cached() { if (!this.cache) { this.saved = new Map(); this.savedCore = new Map(); this.savedStop = new Map();
+      this.cache = this.sql.exec("SELECT id, j FROM pos").toArray().map(r => { const p = JSON.parse(r.j); this.saved.set(p.id, r.j); this.savedCore.set(p.id, coreOf(p)); this.savedStop.set(p.id, p.stop); return p; }); }
+    return this.cache; }
+  save(p) { this.cached(); const j = JSON.stringify(p, noTmp), had = this.saved.has(p.id); p._d = 0; if (had && this.saved.get(p.id) === j) return 0;
+    if (had) this.x("UPDATE pos SET j=? WHERE id=?", j, p.id); else this.x("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, j);
+    this.saved.set(p.id, j); this.savedCore.set(p.id, coreOf(p)); this.savedStop.set(p.id, p.stop); return 1; }
+  drop(id) { const P = this.cached(), i = P.findIndex(p => p.id === id); if (i >= 0) P.splice(i, 1); if (this.saved.has(id) || i >= 0) this.x("DELETE FROM pos WHERE id=?", id); this.saved.delete(id); this.savedCore.delete(id); this.savedStop.delete(id); }
+  closedMap() { if (!this.closedM) { this.closedM = new Map(); this.sql.exec("SELECT j FROM closed ORDER BY ts").toArray().forEach(r => { const c = JSON.parse(r.j); this.closedM.set(c.id, c); }); } return this.closedM; }
+  putClosed(c, now) { this.x("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", c.id, JSON.stringify(c), now); const M = this.closedMap(); M.delete(c.id); M.set(c.id, c); }
+  planO() { if (this.plan === undefined) { try { this.plan = JSON.parse(this.m("plan") || "null"); } catch (e) { this.plan = null; } this.planK = this.plan ? planKey(this.plan) : ""; } return this.plan; }
+  setPlan(pl, now) { this.planO(); const k = planKey(pl); this.plan = pl;                                // the candidates change with every scan: on disk at most every 5 min; goal / slots / limits at once
+    if (k !== this.planK || now - (this.planAt || 0) >= PLAN_SAVE_MS) { this.planK = k; this.planAt = now; this.m("plan", JSON.stringify(pl)); } }
+  enabled() { if (this.en === undefined) { const v = this.m("enabled"); this.enSet = v !== null; this.en = v === null ? 0 : (+v ? 1 : 0); } return this.en; }
+  async setAlarm(t) { this.rows(1); try { await this.ctx.storage.setAlarm(t); } catch (e) { this.full(e); } }
+
+  // --- 1.6 meters of the UTC day: requests (n), rows written (w), duration in GB-s (g) + the heartbeat; one row «hb», written about once a minute
+  load(now) { const d = dayOf(now || Date.now());
+    if (!this.hb) { let o = null; try { o = JSON.parse(this.sql.exec("SELECT v FROM meta WHERE k=?", "hb").toArray()[0].v); } catch (e) { o = null; }
+      if (o && typeof o === "object") this.hb = o;
+      else { const g = (k) => { try { const r = this.sql.exec("SELECT v FROM meta WHERE k=?", k).toArray()[0]; return r ? +r.v || 0 : 0; } catch (e) { return 0; } };   // first run after 1.5: its counters are taken over
+        this.hb = { d, n: g("bill|" + d), lastSync: g("lastSync"), lastTick: g("lastTick"), lastPrices: g("lastPrices"), ticks: g("ticks"), wsOpens: g("wsOpens"), streamCloses: g("streamCloses") };
+        this.hb.w = this.hb.n; this.hb.g = 0; } }
+    if (this.hb.d !== d) { this.hb.d = d; this.hb.n = 0; this.hb.w = 0; this.hb.g = 0; this.hb.fin = 0; delete this.hb.err; this.tierSaved = -1; this.wakeAt = 0; }   // 00:00 UTC: Cloudflare's limits start again («wait» stays until the phone syncs)
+    return this.hb; }
+  bill(u, now) { this.load(now); this.hb.n = (this.hb.n || 0) + u; return this.hb.n; }
+  dur(now, ms) { this.load(now);                                                                         // an open price stream is billed for every second it is open; without it — the time a request or a tick took
+    if (this.ws && this.durT) this.hb.g = (this.hb.g || 0) + Math.max(0, Math.min(now - this.durT, 120000)) / 1000 * GB; else if (ms >= 0) this.hb.g = (this.hb.g || 0) + (ms + 100) / 1000 * GB; this.durT = now; }
+  seats() { if (!this.seatsN) { const s = Math.floor(+this.m("seats") || 0); this.seatsN = s >= 1 ? Math.min(MAX_USERS, s) : MAX_USERS; } return this.seatsN; }   // never told → the smallest share (all 5 seats)
+  // this seat's share of the three daily limits; the fullest one decides: 85 % → ticks every 30 s, no new entries, less on disk · 95 % (duration 90 %) → the price stream closes · 100 % → local
+  budget() { const h = this.hb || this.load(Date.now()), S = this.seats();
+    const b = Math.max(1, Math.floor(envNum(this.env, "DO_DAY_BUDGET", 90000, DAY_LIMIT * 0.95) / S)), rowsB = Math.max(1, Math.floor(envNum(this.env, "DO_ROWS_BUDGET", 90000, ROWS_LIMIT * 0.95) / S)), durB = Math.max(1, Math.floor(envNum(this.env, "DO_DUR_BUDGET", 12500, DUR_LIMIT * 0.97) / S));
+    const n = h.n || 0, w = h.w || 0, g = h.g || 0, fn = n / b, fw = w / rowsB, fg = g / durB, f = Math.max(fn, fw), fa = Math.max(f, fg), local = fa >= 1;
+    return { b, n: Math.round(n), seats: S, rows: Math.round(w), rowsB, dur: Math.round(g), durB, pct: Math.floor(fa * 100), by: fa === fn ? "requests" : (fa === fw ? "rows" : "time"),
+             stream: f < 0.95 && fg < 0.9, slow: f >= 0.85, local, wait: h.wait ? 1 : 0, err: h.err || "", until: local ? Date.parse(h.d + "T00:00:00Z") + 864e5 : 0 }; }
+  saveHb(now, force) { const h = this.load(now), B = this.budget(), tier = B.local ? 3 : (!B.stream ? 2 : (B.slow ? 1 : 0));   // the counters survive an eviction: written at every tier change, more often near the limit
+    const due = force || tier !== this.tierSaved || now - (this.hbAt || 0) >= HB_MS || now < (this.hbAt || 0) || (B.pct >= 90 && (h.n - (this.savedN || 0) >= B.b * 0.005 || h.w - (this.savedW || 0) >= B.rowsB * 0.005));
+    if (!due) return false; this.rows(1); try { this.sql.exec(UPSERT, "hb", JSON.stringify(h)); } catch (e) { this.full(e); } this.hbAt = now; this.tierSaved = tier; this.savedN = h.n; this.savedW = h.w; return true; }
+  tickMs(B) { return B.slow ? 30000 : Math.max(TICK_MS, Math.ceil(86400 / (0.4 * B.rowsB)) * 1000); }   // every tick sets an alarm (one row): the ticks take at most 40 % of the rows share
+  stopStream(why) { if (this.ws) { try { this.dur(Date.now()); this.ws.close(1000, why || "stop"); } catch (e) {} this.ws = null; } }
+  async rest(B) { this.stopStream("daily budget: local"); this.hb.wait = 1;                             // local: no stream, no ticks; one wake-up after the reset (the phone normally syncs first)
+    const at = B.until + LOCAL_WAKE_MS; if (this.wakeAt !== at) { this.wakeAt = at; if (this.enabled() !== 0 && (this.cached().length || this.planO())) await this.setAlarm(at); } }
+
+  // --- visualisation: the phone's snapshot of all processes (owner 2.12 01:12) + a per-minute series for the charts (3 days).
+  // 1.6: the snapshot and the running minute live in memory; on disk — the snapshot every 5 min, one point per finished minute (every 5 min above 85 %).
+  vizSer() { if (!this.vizS) this.vizS = this.sql.exec("SELECT ts, j FROM vizh ORDER BY ts").toArray().map(r => Object.assign({ t: r.ts }, JSON.parse(r.j))); return this.vizS; }
+  vizFlush() { const c = this.vizCur; if (!c) return; this.vizCur = null; this.x("INSERT OR REPLACE INTO vizh (ts,j) VALUES (?,?)", c.mk, c.j); const S = this.vizSer(), pt = Object.assign({ t: c.mk }, JSON.parse(c.j));
+    if (S.length && S[S.length - 1].t === c.mk) S[S.length - 1] = pt; else S.push(pt); }
+  vizPut(snap, now) { this.load(now); if (!snap || typeof snap !== "object") return { ok: false }; const txt = JSON.stringify(snap); if (txt.length > 900000) return { ok: false, why: "too_big" };
+    const slow = this.budget().slow; this.vizMem = { txt, ts: now };
+    if (now - (this.vizAt || 0) >= (slow ? 3 : 1) * VIZ_SAVE_MS || now < (this.vizAt || 0)) { this.vizAt = now; this.m("viz", now + "|" + txt); }
+    const stepMs = (slow ? 5 : 1) * 60000, mk = Math.floor(now / stepMs) * stepMs, k = snap.kpi || {};
+    if (this.vizCur && this.vizCur.mk !== mk) this.vizFlush();
+    this.vizCur = { mk, j: JSON.stringify({ s: k.strictEq, o: k.openEq, d: k.day, w: k.win, n: k.strictPos, no: k.openPos }) };
+    if (now - (this.vizClean || 0) >= CLEAN_MS) { this.vizClean = now; const cut = now - 3 * 864e5, S = this.vizSer(); if (S.length && S[0].t < cut) { this.x("DELETE FROM vizh WHERE ts<?", cut); this.vizS = S.filter(p => p.t >= cut); } }
+    return { ok: true, bytes: txt.length }; }
+  vizGet(now) { this.load(now); let snap = null, ts = 0;
+    if (this.vizMem) { try { snap = JSON.parse(this.vizMem.txt); ts = this.vizMem.ts; } catch (e) {} }
+    else { const v = this.m("viz") || "", i = v.indexOf("|"); try { if (i > 0 && /^\d+$/.test(v.slice(0, i))) { ts = +v.slice(0, i); snap = JSON.parse(v.slice(i + 1)); } else { snap = JSON.parse(v || "null"); ts = +this.m("vizTs") || 0; } } catch (e) {} }
+    let series = this.vizSer().slice(); const c = this.vizCur; if (c) { const pt = Object.assign({ t: c.mk }, JSON.parse(c.j)); if (series.length && series[series.length - 1].t === c.mk) series[series.length - 1] = pt; else series.push(pt); }
+    return { ok: true, now, snapTs: ts, snap, series, engine: this.state(now) }; }
 
   async sync(body, now) {
-    now = now || Date.now(); const ack = new Set((body.ack || []).map(String));
-    ack.forEach(id => this.sql.exec("DELETE FROM closed WHERE id=?", id));                          // the phone applied these closes
-    const closedIds = new Set(this.sql.exec("SELECT id FROM closed").toArray().map(r => r.id));
-    const incoming = (Array.isArray(body.positions) ? body.positions : []).slice(0, 200).map(cleanPos).filter(Boolean);
-    const keep = new Set(); const old = {}; this.allPos().forEach(p => { old[p.id] = p; });
-    (body.imported || []).forEach(id => { id = String(id); if (old[id] && old[id].src === "server") this.sql.exec("DELETE FROM pos WHERE id=?", id); delete old[id]; });   // the phone took it into its books
-    (body.drop || []).forEach(id => { id = String(id); const o = old[id]; if (o && o.src === "server") { this.sql.exec("DELETE FROM pos WHERE id=?", id); delete old[id]; } });   // the phone refused it
+    now = now || Date.now(); this.load(now); body = body || {}; const C = this.closedMap();
+    [...new Set((body.ack || []).map(String))].slice(0, 400).forEach(id => { if (C.has(id)) { this.x("DELETE FROM closed WHERE id=?", id); C.delete(id); } });   // the phone applied (or refused) these closes
+    const incoming = []; (Array.isArray(body.positions) ? body.positions : []).slice(0, 200).forEach(r => { const c = cleanPos(r); if (c) { if (!(+r.ts > 0)) c._nots = 1; incoming.push(c); } });
+    const old = {}; this.cached().forEach(p => { old[p.id] = p; }); const keep = new Set();
+    (body.imported || []).forEach(id => { id = String(id); if (old[id] && old[id].src === "server") this.drop(id); delete old[id]; });   // the phone took it into its books
+    (body.drop || []).forEach(id => { id = String(id); const o = old[id]; if (o && o.src === "server") { this.drop(id); delete old[id]; } });   // the phone refused it
     Object.keys(old).forEach(id => { if (old[id].src === "server") keep.add(id); });                     // server opens wait for the phone
-    if (body.plan) { const pl = cleanPlan(body.plan); if (pl) this.m("plan", JSON.stringify(pl)); }
-    incoming.forEach(p => { if (closedIds.has(p.id)) return;                                            // closed here, phone has not seen it yet
-      const o = old[p.id]; if (o) { p.pk = p.side * (o.pk - p.pk) > 0 ? o.pk : p.pk;
-        const edit = p.own === 1 && p.ownTs > (o.ownTs || 0);                                          // 1.5: an owner's edit the server has not seen — taken exactly, also wider (cleanPos keeps it within 4 %)
-        if (!edit && p.side * (o.stop - p.stop) > 0) p.stop = o.stop;                                  // otherwise never loosen a stop
-        if (o.own === 1 && p.own !== 1) { p.own = 1; p.ownTs = o.ownTs; }                               // an owner's position stays one until it is closed
-        p.be = (o.be || p.be) ? 1 : 0; }
-      this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); keep.add(p.id); });
-    Object.keys(old).forEach(id => { if (!keep.has(id)) this.sql.exec("DELETE FROM pos WHERE id=?", id); });   // the phone closed it
-    if (body.plan && body.enabled !== false) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.ctx.storage.setAlarm(now + 1000); }
-    this.cache = null; this.m("lastSync", now); this.m("enabled", body.enabled === false ? 0 : 1);
-    if (keep.size && body.enabled !== false) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.ctx.storage.setAlarm(now + 1000); }
+    if (body.plan) { const pl = cleanPlan(body.plan); if (pl) this.setPlan(pl, now); }
+    incoming.forEach(p => { const nots = p._nots; delete p._nots; if (p.book === "strict") p.ts = 1e15;
+      const cl = C.get(p.id); if (cl && sameDeal(cl, p)) return;                                        // closed here, the phone has not seen it yet (1.6: the same position — a new one under a reused id is taken)
+      let o = old[p.id]; if (o && !sameDeal(o, p)) { this.drop(p.id); o = null; }                       // 1.6: the id is reused by a new position → nothing of the old one is inherited
+      if (o) { const pk = p.side * (o.pk - p.pk) > 0 ? o.pk : p.pk, pk0 = o.pk, ts0 = o.ts, oTs = o.ownTs || 0;
+        // the owner's edit: a mark strictly newer than the one held (both from the phone's clock); a held mark from a clock that ran ahead gives way to any other mark
+        const edit = p.own === 1 && (p.ownTs > oTs || (oTs > now + 60000 && p.ownTs !== oTs));
+        const stop = (!edit && p.side * (o.stop - p.stop) > 0) ? o.stop : p.stop;                       // otherwise a stop is never loosened
+        const be = (o.be || p.be) ? 1 : 0, own = (o.own === 1 || p.own === 1) ? 1 : 0, ownTs = edit ? p.ownTs : oTs;   // an owner's position stays one until it is closed; an older mark never replaces a newer one
+        Object.assign(o, p, { pk, stop, be }); if (own) { o.own = 1; o.ownTs = ownTs || p.ownTs || 0; } else { delete o.own; delete o.ownTs; }
+        if (nots && p.book !== "strict") o.ts = ts0;
+        if (coreOf(o) !== this.savedCore.get(o.id)) this.save(o); else if (o.pk !== pk0 && !o._d) o._d = 1; }   // on disk only what changed (1.5 rewrote every position on every sync)
+      else { this.cached().push(p); this.save(p); }
+      keep.add(p.id); });
+    this.cached().slice().forEach(p => { if (!keep.has(p.id)) this.drop(p.id); });                       // the phone closed it
+    const en = body.enabled === false ? 0 : 1; if (en !== this.enabled() || !this.enSet) { this.en = en; this.enSet = true; this.m("enabled", en); }
+    const B = this.budget(); this.hb.lastSync = now; this.hb.wait = B.local ? 1 : 0;                      // the phone is here: the copy is fresh again
+    if (!en) { this.stopStream("switched off on the phone"); this.wakeAt = 0; if (this.ctx.storage.deleteAlarm) { try { this.rows(1); await this.ctx.storage.deleteAlarm(); } catch (e) {} } }
+    else if (!B.local && (this.cached().length || body.plan)) { const a = await this.ctx.storage.getAlarm(); if (!a || a > now + 60000) await this.setAlarm(now + 1000); }   // also replaces the wake-up set while local
     return this.state(now);
   }
 
-  state(now) {
-    const closes = this.sql.exec("SELECT j FROM closed ORDER BY ts").toArray().map(r => JSON.parse(r.j));
-    return { ok: true, v: ENGINE_VERSION, now: now || Date.now(), positions: this.allPos(), closes,
-             lastTick: +this.m("lastTick") || 0, lastPrices: +this.m("lastPrices") || 0, ticks: +this.m("ticks") || 0,
-             budget: this.budget(), stream: { on: !!this.ws, syms: this.wsSyms || "", lastMsgAgoMs: this.wsLast ? (now || Date.now()) - this.wsLast : null, msgs: this.wsMsgs || 0, opens: +this.m("wsOpens") || 0, closes: +this.m("streamCloses") || 0 }, win: this.win(now || Date.now()), drive: JSON.parse(this.m("drive") || "null") };
+  state(now) { now = now || Date.now(); const h = this.load(now);
+    return { ok: true, v: ENGINE_VERSION, now, positions: this.cached().map(p => JSON.parse(JSON.stringify(p, noTmp))), closes: [...this.closedMap().values()],
+             lastTick: h.lastTick || 0, lastPrices: h.lastPrices || 0, ticks: h.ticks || 0, lastSync: h.lastSync || 0, enabled: this.enabled(), tickMs: this.tickMs(this.budget()),
+             budget: this.budget(), stream: { on: !!this.ws, syms: this.wsSyms || "", lastMsgAgoMs: this.wsLast ? now - this.wsLast : null, msgs: this.wsMsgs || 0, opens: h.wsOpens || 0, closes: h.streamCloses || 0 }, win: this.win(now), drive: this.driveD || null };
   }
 
   async tick(now, fetcher) {
-    now = now || Date.now(); const P = this.cached(); if (!P.length) return { n: 0 };
+    now = now || Date.now(); const h = this.load(now), P = this.cached(); if (!P.length) return { n: 0 };
     const streamOk = this.ws && now - (this.wsLast || 0) < WS_STALE_MS;
     const tks = [...new Set(P.map(p => p.tk))].filter(t => !(streamOk && /-USD$/.test(t)));   // crypto from the stream while it is alive
     const px = tks.length ? await prices(tks, fetcher || fetch, now) : {}; let n = 0, priced = 0;
     P.slice().forEach(p => { const q = px[p.tk]; if (!q) return; priced++; if (this.check(p, q.px, now)) n++; });
-    this.flush();
-    this.sql.exec("DELETE FROM closed WHERE ts<?", now - KEEP_CLOSED_MS);
-    this.m("lastTick", now); this.m("ticks", (+this.m("ticks") || 0) + 1); if (priced) this.m("lastPrices", now);
+    this.flush(now);
+    if (now - (this.cleanAt || 0) >= CLEAN_MS || now < (this.cleanAt || 0)) { this.cleanAt = now; const cut = now - KEEP_CLOSED_MS, M = this.closedMap(); let old = 0; M.forEach((c, id) => { if (c.ts < cut) { M.delete(id); old++; } }); if (old) this.x("DELETE FROM closed WHERE ts<?", cut); }
+    h.lastTick = now; h.ticks = (h.ticks || 0) + 1; if (priced) h.lastPrices = now;
     return { n, priced };
   }
 
@@ -167,60 +250,57 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     if (p.book === "strict") p.ts = 1e15; const pk0 = p.pk, st0 = p.stop, be0 = p.be; let X;
     if (p.own === 1) { if (p.side * (px - p.pk) > 0) p.pk = px;                                       // 1.5: the owner's stop is executed, not moved (the phone moves it and sends it)
       X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: "stop" } : (p.side * (px - p.tgt) >= 0 ? { px: p.tgt, why: "target" } : null); }
-    else X = step(p, px, now, p.fee);
+    else { X = step(p, px, now, p.fee);
+      if (p.book === "strict" && p.side * (st0 - p.stop) > 0) { p.stop = st0;                         // 1.6: the server never loosens a strict stop (the break-even step did when the phone's stop was already tighter)
+        X = p.side * (px - p.stop) <= 0 ? { px: p.stop, why: p.be ? "trail" : "stop" } : ((X && X.why !== "stop" && X.why !== "trail") ? X : null); } }
     p.last = px; if (p.pk !== pk0) p.pkTs = now;
-    if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat };
-      this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now); this.sql.exec("DELETE FROM pos WHERE id=?", p.id); this.cache = null; return c; }
-    if (p.stop !== st0 || p.be !== be0) this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); else p._dirty = 1;   // a moved stop is saved at once, the rest on flush
+    if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat, stop0: st0, own: p.own === 1 ? 1 : 0 };
+      this.putClosed(c, now); this.drop(p.id); return c; }
+    // on disk at once: break-even and a stop that moved 0.1 % of the entry away from the stored one; smaller moves within a minute, a new peak within 5 minutes
+    if (p.be !== be0 || (p.stop !== st0 && !(Math.abs(p.stop - (this.savedStop.has(p.id) ? this.savedStop.get(p.id) : NaN)) / p.entry * 100 < STOP_NOW_PCT))) this.save(p);
+    else if (p.stop !== st0) p._d = 2; else if (p.pk !== pk0 && !p._d) p._d = 1;
     return null; }
-  cached() { if (!this.cache) this.cache = this.allPos(); return this.cache; }
-  flush() { (this.cache || []).forEach(p => { if (p._dirty) { delete p._dirty; this.sql.exec("UPDATE pos SET j=? WHERE id=?", JSON.stringify(p), p.id); } }); }
-  // --- billable units per UTC day (owner 2.12 12:25: the Free plan stopped at 100 000 DO requests — the bookTicker stream sent ~1.2 M messages/hour).
-  // Cloudflare counts HTTP requests and alarms as 1, incoming WebSocket messages 20:1. Over BUDGET_STREAM the stream closes (stops fall back to 5-s REST
-  // polling, outbound fetches are not DO requests); over BUDGET_SLOW the alarm slows to 30 s; at the whole share the engine is local (1.5, see the top).
-  // Budget from env DO_DAY_BUDGET (default 90 000, never above 95 000), divided by the number of registered seats the Worker reports.
-  bill(u, now) { const d = new Date(now || Date.now()).toISOString().slice(0, 10); if (this.billD !== d) { this.billD = d; this.billN = +(this.m("bill|" + d) || 0); }
-    this.billN += u; this.billU = (this.billU || 0) + u; if (this.billU >= 50) { this.billU = 0; this.m("bill|" + d, Math.round(this.billN)); } return this.billN; }
-  seats() { if (!this.seatsN) this.seatsN = Math.max(1, Math.min(MAX_USERS, Math.floor(+this.m("seats") || 1))); return this.seatsN; }
-  budget() { const all = Math.min(+((this.env && this.env.DO_DAY_BUDGET) || 90000), DAY_LIMIT * 0.95), b = Math.floor(all / this.seats()), n = this.billN || 0, local = n >= b;   // 1.5: this seat's share; at 100 % → local
-    return { b, n: Math.round(n), seats: this.seats(), stream: n < b * 0.85, slow: n >= b * 0.95, local, until: local ? Date.parse(this.billD + "T00:00:00Z") + 864e5 : 0 }; }
+  flush(now, all) { const slow = this.budget().slow, fs = all || now - (this.flS || 0) >= (slow ? 5 : 1) * FLUSH_STOP_MS || now < (this.flS || 0), fp = all || now - (this.flP || 0) >= (slow ? 3 : 1) * FLUSH_PK_MS || now < (this.flP || 0); let n = 0;
+    if (fs || fp) this.cached().forEach(p => { if ((p._d === 2 && fs) || (p._d >= 1 && fp)) n += this.save(p); }); if (fs) this.flS = now; if (fp) this.flP = now; return n; }
+
   // --- live crypto stream (Binance !miniTicker@arr: one message per second with every changed coin; vc 1.3, was bookTicker per coin)
   onQuote(sym, bid, ask, now, counted) { const tk = String(sym).replace(/USDT$/, "-USD"); this.wsLast = now; if (!counted) this.wsMsgs = (this.wsMsgs || 0) + 1; let n = 0;
     this.cached().slice().forEach(p => { if (p.tk !== tk) return; const px = p.side > 0 ? bid : ask; if (!(px > 0)) return; if (this.check(p, px, now)) n++; });
-    if (n) { this.m("streamCloses", (+this.m("streamCloses") || 0) + n); } return n; }
-  async ensureStream(now, opener) {
+    if (n) { const h = this.load(now); h.streamCloses = (h.streamCloses || 0) + n; } return n; }
+  async ensureStream(now, opener) { this.load(now);
     const syms = [...new Set(this.cached().filter(p => /-USD$/.test(p.tk)).map(p => p.tk.replace(/-USD$/, "usdt").toLowerCase()))].sort().join("/");
     const alive = this.ws && now - (this.wsLast || this.wsOpen || 0) < WS_STALE_MS;
-    if (!syms) { if (this.ws) { try { this.ws.close(1000, "no crypto positions"); } catch (e) {} this.ws = null; } this.wsSyms = ""; return "none"; }
-    if (!this.budget().stream) { if (this.ws) { try { this.ws.close(1000, "daily budget"); } catch (e) {} this.ws = null; } return "budget"; }
+    if (!syms) { this.stopStream("no crypto positions"); this.wsSyms = ""; return "none"; }
+    if (!this.budget().stream) { this.stopStream("daily budget"); return "budget"; }
     if (alive && this.wsSet && syms.split("/").every(x => this.wsSet.has(x))) { this.wsSyms = syms; this.wsSet = new Set(syms.split("/")); return "alive"; }
     if (alive && syms === this.wsSyms) return "alive";
-    if (this.ws) { try { this.ws.close(1000, "resubscribe"); } catch (e) {} this.ws = null; }
-    if (this.ws && alive) { this.wsSyms = syms; this.wsSet = new Set(syms.split("/")); return "alive"; }   /* one all-market stream: a new coin needs no resubscribe */
+    this.stopStream("resubscribe");
     try { const url = "https://data-stream.binance.vision/ws/!miniTicker@arr";
       const ws = await (opener || (async u => { const r = await fetch(u, { headers: { Upgrade: "websocket" } }); return r.webSocket; }))(url); if (!ws) return "no_ws";
-      ws.accept && ws.accept(); this.ws = ws; this.wsSyms = syms; this.wsSet = new Set(syms.split("/")); this.wsOpen = now; this.wsLast = 0; this.m("wsOpens", (+this.m("wsOpens") || 0) + 1);
-      ws.addEventListener("message", ev => { try { const t = Date.now(); this.bill(1 / 20, t); this.wsLast = t; this.wsMsgs = (this.wsMsgs || 0) + 1; const j = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data)), A = Array.isArray(j) ? j : (Array.isArray(j.data) ? j.data : [j.data || j]);
+      ws.accept && ws.accept(); this.ws = ws; this.wsSyms = syms; this.wsSet = new Set(syms.split("/")); this.wsOpen = now; this.wsLast = 0; this.durT = now; this.hb.wsOpens = (this.hb.wsOpens || 0) + 1;
+      ws.addEventListener("message", ev => { try { const t = Date.now(); this.bill(1 / 20, t); this.dur(t); this.wsLast = t; this.wsMsgs = (this.wsMsgs || 0) + 1; const j = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data)), A = Array.isArray(j) ? j : (Array.isArray(j.data) ? j.data : [j.data || j]);
         A.forEach(d => { if (d && d.s && this.wsSet && this.wsSet.has(String(d.s).toLowerCase())) { const px = +(d.c != null ? d.c : d.b); this.onQuote(d.s, d.b != null ? +d.b : px, d.a != null ? +d.a : px, t, 1); } });
-        if (!this.budget().stream) { try { ws.close(1000, "daily budget"); } catch (e) {} if (this.ws === ws) this.ws = null; } } catch (e) {} });
+        if (this.ws === ws && (!this.budget().stream || this.enabled() === 0)) this.stopStream("daily budget"); } catch (e) {} });
       ws.addEventListener("close", () => { if (this.ws === ws) this.ws = null; }); ws.addEventListener("error", () => { if (this.ws === ws) this.ws = null; });
       return "opened"; } catch (e) { this.ws = null; return "error"; } }
   closeRec(p, px, why, now) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px, why, by: p.by, ts: now, net: +(p.side * (px - p.entry) * p.qty - (p.fee || 0.2) / 100 * p.entry * p.qty).toFixed(2), src: "server", origin: p.src || "phone" };
-    this.sql.exec("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", p.id, JSON.stringify(c), now); this.sql.exec("DELETE FROM pos WHERE id=?", p.id); this.cache = null; return c; }
-  win(now) { const pl = JSON.parse(this.m("plan") || "null"), min = (pl && pl.min) || 30, W = min * 60000, t0 = Math.floor(now / W) * W, d0 = new Date(now); d0.setUTCHours(0, 0, 0, 0);
-    let net = 0, day = 0; this.sql.exec("SELECT j FROM closed").toArray().forEach(r => { const c = JSON.parse(r.j); if (c.ts >= t0) net += c.net; if (c.ts >= d0.getTime()) day += c.net; });
-    this.allPos().forEach(p => { if (p.src === "server" && p.last > 0) net += p.side * (p.last - p.entry) * p.qty; });
+    this.putClosed(c, now); this.drop(p.id); return c; }
+  win(now) { const pl = this.planO(), min = (pl && pl.min) || 30, W = min * 60000, t0 = Math.floor(now / W) * W, d0 = new Date(now); d0.setUTCHours(0, 0, 0, 0);
+    let net = 0, day = 0; this.closedMap().forEach(c => { if (c.ts >= t0) net += c.net; if (c.ts >= d0.getTime()) day += c.net; });
+    this.cached().forEach(p => { if (p.src === "server" && p.last > 0) net += p.side * (p.last - p.entry) * p.qty; });
     return { t0, min, net: +net.toFixed(2), day: +day.toFixed(2), goal: (pl && pl.goal) || 0 }; }
   async drive(now, fetcher) {
-    const pl = JSON.parse(this.m("plan") || "null"); const away = now - (+this.m("lastSync") || 0) > AWAY_MS;
-    const D = { ts: now, away, opens: [], rot: [], why: "" };
-    if (!pl || !pl.goal) { D.why = "no plan from the phone"; this.m("drive", JSON.stringify(D)); return D; }
-    if (!away) { D.why = "phone online: the phone trades"; this.m("drive", JSON.stringify(D)); return D; }
+    const h = this.load(now), pl = this.planO(), away = now - (h.lastSync || 0) > AWAY_MS, B = this.budget();
+    const D = { ts: now, away, opens: [], rot: [], why: "" }; this.driveD = D;
+    if (!pl || !pl.goal) { D.why = "no plan from the phone"; return D; }
+    if (!away) { D.why = "phone online: the phone trades"; return D; }
+    if (h.wait) { D.why = "after the daily limit: stops only until the phone's first sync (the copy here is hours old)"; return D; }   // 1.6
+    if (B.slow) { D.why = "85 % of the daily share used: stops only, no new entries"; return D; }                                      // 1.6
     const W = this.win(now); D.win = W;
-    if (pl.dayLoss > 0 && W.day <= -pl.dayLoss) { D.why = "day loss limit"; this.m("drive", JSON.stringify(D)); return D; }
-    if (W.net >= W.goal) { D.why = "window goal reached: keep positions, no new entries"; this.m("drive", JSON.stringify(D)); return D; }
-    const P = this.allPos().filter(p => p.book === "strict"), held = new Set(P.map(p => p.tk)); let nStk = P.filter(p => !/-USD$/.test(p.tk)).length, nCr = P.length - nStk;
-    const hk = Math.floor(now / 3600e3), H = JSON.parse(this.m("opensH") || "{}"); if (H.h !== hk) { H.h = hk; H.n = 0; }
+    if (pl.dayLoss > 0 && W.day <= -pl.dayLoss) { D.why = "day loss limit"; return D; }
+    if (W.net >= W.goal) { D.why = "window goal reached: keep positions, no new entries"; return D; }
+    const P = this.cached().filter(p => p.book === "strict"), held = new Set(P.map(p => p.tk)); let nStk = P.filter(p => !/-USD$/.test(p.tk)).length, nCr = P.length - nStk;
+    const hk = Math.floor(now / 3600e3), H = h.oh && h.oh.h === hk ? h.oh : { h: hk, n: 0 };
     let free = Math.max(0, pl.maxStk - nStk) + Math.max(0, pl.maxCr - nCr), room = Math.min(MAX_OPENS_TICK, MAX_OPENS_HOUR - H.n);
     const C = rank(pl.cand.filter(c => !held.has(c.tk) && (c.grade === "A" || c.grade === "B" || c.src === "crypto") && (c.src === "crypto" || Math.abs(c.mv) >= 3)));
     // rotation: behind the goal, no free slot → close one stalled position that is in profit
@@ -238,34 +318,43 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
         const tgt = (c.tgt && c.side * (c.tgt - px) > 0) ? c.tgt : px * (1 + c.side * 2 * sp / 100), qty = cr ? +(pl.slot / px).toFixed(6) : Math.max(1, Math.floor(pl.slot / px));
         const p = { id: "srv|" + c.tk + "|" + now, book: "strict", tk: c.tk, side: c.side, qty, entry: px, stop: px * (1 - c.side * sp / 100), tgt, sp, pk: px, pkTs: now, be: 0, ts: 1e15, openTs: now,
                     fee: cr ? 0.2 : 0.05, by: "scan", src: "server", why: c.src === "crypto" ? "crypto_analysis" : "scanner_" + (c.grade || "?"), last: px };
-        this.sql.exec("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, JSON.stringify(p)); this.cache = null; held.add(c.tk); if (cr) nCr++; else nStk++; free--; room--; H.n++;
+        this.cached().push(p); this.save(p); held.add(c.tk); if (cr) nCr++; else nStk++; free--; room--; H.n++;
         D.opens.push(c.tk + (c.side > 0 ? "▲" : "▼") + ":ok"); }
     }
-    this.m("opensH", JSON.stringify(H)); D.why = D.why || "behind the goal: filling / rotating"; this.m("drive", JSON.stringify(D)); return D;
+    h.oh = H; D.why = D.why || "behind the goal: filling / rotating"; if (D.opens.some(x => /:ok$/.test(x)) || D.rot.length) this.saveHb(now, true); return D;
   }
 
   async alarm() {
-    const now = Date.now(); this.bill(1, now); const B = this.budget();
-    if (B.local) { if (this.ws) { try { this.ws.close(1000, "daily budget: local"); } catch (e) {} this.ws = null; }   // 1.5: local until the limit resets — nothing is spent; one wake-up after the reset
-      if (this.allPos().length || this.m("plan")) await this.ctx.storage.setAlarm(B.until + LOCAL_WAKE_MS); return; }
-    if (+this.m("enabled") === 0 || now - (+this.m("lastSync") || 0) > IDLE_STOP_MS) return;   // switched off / phone gone a week
-    try { await this.ensureStream(now); } catch (e) {}
-    try { await this.tick(now); } catch (e) {}
-    if (now - (+this.m("lastDrive") || 0) >= DRIVE_MS) { this.m("lastDrive", now); try { await this.drive(now); } catch (e) {} }
-    if (this.allPos().length || this.m("plan")) await this.ctx.storage.setAlarm(Date.now() + (this.budget().slow ? 30000 : TICK_MS));
+    const t0 = Date.now(); this.load(t0); this.wakeAt = 0; this.bill(1, t0); let B = this.budget();
+    if (B.local) { await this.rest(B); this.saveHb(t0, true); return; }                                 // local until the limit resets: nothing more is spent
+    if (this.enabled() === 0 || t0 - (this.hb.lastSync || 0) > IDLE_STOP_MS) { this.stopStream("switched off / phone gone a week"); this.flush(t0, true); this.saveHb(t0, true); return; }
+    try { await this.ensureStream(t0); } catch (e) {}
+    try { await this.tick(t0); } catch (e) {}
+    if (t0 - (this.lastDrive || 0) >= DRIVE_MS || t0 < (this.lastDrive || 0)) { this.lastDrive = t0; try { await this.drive(t0); } catch (e) {} }
+    const t1 = Date.now(); this.dur(t1, t1 - t0); B = this.budget();
+    if (B.local) { await this.rest(B); this.saveHb(t1, true); return; }
+    if (this.cached().length || this.planO()) await this.setAlarm(t1 + this.tickMs(B)); else this.stopStream("nothing to hold");
+    this.saveHb(t1);
   }
 
   async fetch(request) {
-    const url = new URL(request.url), now = Date.now(); const sn = Math.floor(+request.headers.get("x-qv-seats") || 0);
-    if (sn >= 1 && Math.min(MAX_USERS, sn) !== this.seatsN) { this.seatsN = Math.min(MAX_USERS, sn); this.m("seats", this.seatsN); }   // 1.5: the Worker reports the registered seats → this seat's share
-    this.bill(0, now); const was = this.budget().local; this.bill(1, now);                             // «was»: already local today, before this request
-    const J = (o, st) => { const B = this.budget(), h = { "content-type": "application/json" }; if (B.local) h["x-qv-local-until"] = String(B.until); return new Response(JSON.stringify(o), { status: st || 200, headers: h }); };
-    if (was) { const B = this.budget(); return J({ ok: false, error: "budget_local", until: B.until, budget: B, v: ENGINE_VERSION, why: LOCAL_WHY }, 429); }
-    if (request.method === "POST" && url.pathname.endsWith("/sync")) { let b = {}; try { b = await request.json(); } catch (e) {} return J(await this.sync(b, now)); }
-    if (url.pathname.endsWith("/state")) return J(this.state(now));
-    if (request.method === "POST" && url.pathname.endsWith("/viz")) { let b = null; try { b = await request.json(); } catch (e) {} return J(this.vizPut(b, now)); }
-    if (url.pathname.endsWith("/vizstate")) return J(this.vizGet(now));
-    return new Response("not found", { status: 404 });
+    const url = new URL(request.url), t0 = Date.now(); this.load(t0); const sn = Math.floor(+request.headers.get("x-qv-seats") || 0);
+    if (sn >= 1 && Math.min(MAX_USERS, sn) !== this.seats()) { this.seatsN = Math.min(MAX_USERS, sn); this.m("seats", this.seatsN); }   // the Worker reports the registered seats → this seat's share
+    const was = this.budget().local; this.bill(1, t0);                                                 // «was»: already local today, before this request
+    const isSync = request.method === "POST" && url.pathname.endsWith("/sync"); let out, st = 200;
+    // 1.6: the request that finds the engine local is usually the phone's sync (the line was crossed by a tick). It is served in full — the closes, the server's
+    // opens, «local until» — at most FINAL_SYNCS times a day; from then on the Worker refuses the seat without coming here.
+    const off = isSync && url.searchParams.get("off") === "1";                                           // «off» from the phone is always taken
+    if (was && !(isSync && (off || (this.hb.fin || 0) < FINAL_SYNCS))) { out = { ok: false, error: "budget_local", until: this.budget().until, budget: this.budget(), v: ENGINE_VERSION, why: LOCAL_WHY }; st = 429; }
+    else if (isSync) { let b = {}; try { b = await request.json(); } catch (e) {} if (was && !off) this.hb.fin = (this.hb.fin || 0) + 1; if (off) b.enabled = false; out = await this.sync(b, t0); }
+    else if (url.pathname.endsWith("/state")) out = this.state(t0);
+    else if (request.method === "POST" && url.pathname.endsWith("/viz")) { let b = null; try { b = await request.json(); } catch (e) {} out = this.vizPut(b, t0); }
+    else if (url.pathname.endsWith("/vizstate")) out = this.vizGet(t0);
+    else return new Response("not found", { status: 404 });
+    const t1 = Date.now(); this.dur(t1, t1 - t0); const B = this.budget(), h = { "content-type": "application/json" };
+    if (B.local) { h["x-qv-local-until"] = String(B.until); await this.rest(B); }
+    this.saveHb(t1, B.local && !was); out.now = t1; if (out.budget) out.budget = this.budget(); if (out.engine && out.engine.budget) out.engine.budget = this.budget();
+    return new Response(JSON.stringify(out), { status: st, headers: h });
   }
 }
 
@@ -322,24 +411,30 @@ export async function seatsApi(request, env, url) {
 
 /* ---- local mode (engine 1.5) ---- a seat whose engine said «local until T» is refused here until T: no Durable Object request is made.
    The map lives in the isolate; a new isolate learns it from the first answer of the Durable Object (header x-qv-local-until). */
-const LOCAL = new Map(), LOCAL_WHY = "the server's share of the Cloudflare free daily limit is used — the phone keeps its own stops until the limit resets (00:00 UTC)";
+const OFF_AT = new Map(), LOCAL = new Map(), LOCAL_WHY = "this phone's share of Cloudflare's free daily limits (requests, rows written, duration) is used — the phone keeps its own stops until the limits reset (00:00 UTC)";
 export function localUntil(t, now) { const u = LOCAL.get(t) || 0; if (u && u <= now) LOCAL.delete(t); return u > now ? u : 0; }
 export function localNote(t, r, now) { try { const u = +r.headers.get("x-qv-local-until"); if (u > now && u - now < 26 * 3600e3) LOCAL.set(t, u); } catch (e) {} return r; }
-export function localReset() { LOCAL.clear(); }
-export const localResponse = (u) => new Response(JSON.stringify({ ok: false, error: "budget_local", until: u, v: ENGINE_VERSION, why: LOCAL_WHY }), { status: 429, headers: { "content-type": "application/json" } });
-export const seatCount = () => Math.max(1, Math.min(MAX_USERS, (seatsCache && seatsCache.o && seatsCache.o.t) ? Object.keys(seatsCache.o.t).length : 1));
+export function localReset() { LOCAL.clear(); OFF_AT.clear(); }
+export const localResponse = (u, now) => new Response(JSON.stringify({ ok: false, error: "budget_local", until: u, now: now || Date.now(), v: ENGINE_VERSION, why: LOCAL_WHY }), { status: 429, headers: { "content-type": "application/json" } });   // 1.6: with the server's clock — the phone counts the rest from it, not from its own
+/* 1.6: the number of registered seats, or 0 when this isolate could not read the list — then nothing is told to the engine and it keeps what it knows
+   (1.5 said «1» from an isolate that had not loaded the list — the visualisation path — and the share grew fivefold). */
+export const seatCount = () => (seatsCache && seatsCache.o && seatsCache.o.t) ? Math.max(1, Math.min(MAX_USERS, Object.keys(seatsCache.o.t).length)) : 0;
+export async function seatsKnown(env, now) { try { await seatsLoad(env, now || Date.now()); } catch (e) {} return seatCount(); }
 
 export async function handleEngine(request, env, url) {
   if (request.method === "OPTIONS") return cors(new Response(null, { status: 204 }));
   if (url.pathname.endsWith("/health")) return cors(Response.json({ ok: true, v: ENGINE_VERSION, bound: !!(env && env.QV_ENGINE) }));
   if (!env || !env.QV_ENGINE || !env.QV_USERS) return cors(Response.json({ ok: false, why: "engine not bound" }, { status: 503 }));
   const t = (request.headers.get("x-qv-token") || "").toLowerCase(); if (!TOKEN.test(t)) return cors(Response.json({ ok: false, why: "token" }, { status: 401 }));
+  /* 1.6: local — refused right here: no seat list, no registry, no Durable Object. Only «off» goes through (?off=1: the owner switched the server off on the phone). */
+  const off = url.searchParams.get("off") === "1" && request.method === "POST" && url.pathname.endsWith("/sync");
+  { const now = Date.now(), lu = localUntil(t, now); let pass = false; if (lu && off) { const last = OFF_AT.get(t) || 0; if (now - last >= 60000 || now < last) { OFF_AT.set(t, now); pass = true; } }   // «off» passes at most once a minute
+    if (lu && !pass) return cors(localResponse(lu, now)); }
   /* 1.4: seats are an allow-list read in the Worker — an unknown token is refused here and costs no Durable Object request. */
   const S = await seatsLoad(env, Date.now());
   if (S) { if (!S.t[t]) { let took = false; if (isOwner(request, env)) { try { took = await seatAdd(env, t, Date.now(), "owner"); } catch (e) { took = false; } }
       if (!took) return cors(Response.json({ ok: false, why: "seat", hint: Object.keys(S.t).length >= MAX_USERS ? "all seats are taken" : "this phone has no seat: the owner's key gives it one" }, { status: 403 })); } }
   else { const reg = await env.QV_USERS.get(env.QV_USERS.idFromName("registry")).fetch("https://u/?t=" + t); if (!reg.ok) return cors(reg); }   // KV or the registry did not answer: old path for this request, nobody is locked out
-  const lu = localUntil(t, Date.now()); if (lu) return cors(localResponse(lu));                          // 1.5: local — refused here, the Durable Object is not touched
-  const stub = env.QV_ENGINE.get(env.QV_ENGINE.idFromName(t)); const h = new Headers(request.headers); h.set("x-qv-seats", String(seatCount()));
-  return cors(localNote(t, await stub.fetch(new Request(new Request("https://e" + url.pathname, request), { headers: h })), Date.now()));
+  const stub = env.QV_ENGINE.get(env.QV_ENGINE.idFromName(t)); const h = new Headers(request.headers); const sc = S ? seatCount() : 0; if (sc) h.set("x-qv-seats", String(sc)); else h.delete("x-qv-seats");
+  return cors(localNote(t, await stub.fetch(new Request(new Request("https://e" + url.pathname + (off ? "?off=1" : ""), request), { headers: h })), Date.now()));
 }
