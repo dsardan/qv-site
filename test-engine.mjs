@@ -591,9 +591,9 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   T("1.13: the stock class is over-full by one (2 held, 1 slot) and a STOCK candidate is priced and moves with the day → still nothing rotated: the freed slot could not be used (2 − 1 is not below 1): rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
   R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [ADA] }), { ada: 1 });
   T("1.13: stocks exactly full, the only candidate that can be opened is CRYPTO (its slot is taken by a position that is not stalled) → no stock is rotated for it: a stock's slot is of no use to a crypto candidate: rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
-  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [ADA] }), { ada: 1 }, 2, [pos("ETH-USD", 3000), pos("SOL-USD", 150)]);
+  R = await run(Object.assign({}, base, { maxStk: 0, maxCr: 1, cand: [ADA] }), { ada: 1 }, 2, [pos("ETH-USD", 3000), pos("SOL-USD", 150)]);   // no stock slot either: «no free slot» is counted over both classes
   T("1.13: the same for crypto: over-full by one (2 held, 1 slot), a crypto candidate priced and with the day → nothing rotated: rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "ETH-USD,SOL-USD");
-  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 2, cand: [ADA] }), { ada: 1 }, 1, [pos("ETH-USD", 3000), pos("SOL-USD", 150)]);
+  R = await run(Object.assign({}, base, { maxStk: 0, maxCr: 2, cand: [ADA] }), { ada: 1 }, 1, [pos("ETH-USD", 3000), pos("SOL-USD", 150)]);
   T("1.13: (control) crypto exactly full (2 of 2), the crypto candidate can be opened → one rotated in profit, ADA opened: rot " + R.rot.join(" ") + " · " + R.opens.join(" "), R.rot.length === 1 && R.opens.some(x => x === "ADA-USD▲:ok"));
   R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU] }), {}, 1);
   T("1.13: (control) the candidate is priced and moves with the day, the stock class is exactly full → ONE position rotated in profit and the candidate opened in the same pass: rot " + R.rot.join(" ") + " · opens " + R.opens.join(" ") + " · left " + R.tks,
