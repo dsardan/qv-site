@@ -573,7 +573,7 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   const pos = (tk, e, o) => Object.assign({ id: tk + "|" + (t18 - 5 * 60000) + "|1", book: "strict", tk, side: 1, qty: 10, entry: e, stop: e * 0.97, pk: e * 1.02 }, o);
   const BTC = { id: "BTC-USD|" + (t18 - 600000) + "|1", book: "strict", tk: "BTC-USD", side: 1, qty: 0.01, entry: 100000, stop: 97000 };   // never priced here → never a rotation candidate
   const MU = { tk: "MU", side: 1, mv: 9, grade: "A", src: "scan" }, ADA = { tk: "ADA-USD", side: 1, mv: 0, grade: "", src: "crypto" };
-  const run = async (plan, fo, drives) => { const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; const P0 = [pos("NOW", 88), pos("HON", 200), BTC]; await E.sync({ ot: 1, positions: P0, plan }, t18);
+  const run = async (plan, fo, drives, P1) => { const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; const P0 = P1 || [pos("NOW", 88), pos("HON", 200), BTC]; await E.sync({ ot: 1, positions: P0, plan }, t18);
     for (let k = 1; k <= 5; k++) { E.cached().forEach(p => { if (p.tk !== "BTC-USD") E.check(p, p.entry * 1.02, t18 + k * 1800e3); }); await E.sync({ ot: 1, positions: P0, plan }, t18 + k * 1800e3 + 1000); }
     E.cached().forEach(p => { if (p.tk !== "BTC-USD") E.check(p, p.entry * 1.02, t18 + H3 - 60000); });
     const rot = [], opens = []; for (let d = 0; d < (drives || 2); d++) { const D = await E.drive(t18 + H3 + d * 30000, mkF(t18 + H3 + d * 30000, fo)); rot.push(...D.rot); opens.push(...D.opens); }
@@ -587,6 +587,14 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
     R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
   R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU] }), { noMu: 1 });
   T("1.13: …the candidate has no price → nothing rotated: rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
+  R = await run(Object.assign({}, base, { maxStk: 1, maxCr: 1, cand: [MU] }), {});
+  T("1.13: the stock class is over-full by one (2 held, 1 slot) and a STOCK candidate is priced and moves with the day → still nothing rotated: the freed slot could not be used (2 − 1 is not below 1): rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
+  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [ADA] }), { ada: 1 });
+  T("1.13: stocks exactly full, the only candidate that can be opened is CRYPTO (its slot is taken by a position that is not stalled) → no stock is rotated for it: a stock's slot is of no use to a crypto candidate: rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
+  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [ADA] }), { ada: 1 }, 2, [pos("ETH-USD", 3000), pos("SOL-USD", 150)]);
+  T("1.13: the same for crypto: over-full by one (2 held, 1 slot), a crypto candidate priced and with the day → nothing rotated: rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "ETH-USD,SOL-USD");
+  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 2, cand: [ADA] }), { ada: 1 }, 1, [pos("ETH-USD", 3000), pos("SOL-USD", 150)]);
+  T("1.13: (control) crypto exactly full (2 of 2), the crypto candidate can be opened → one rotated in profit, ADA opened: rot " + R.rot.join(" ") + " · " + R.opens.join(" "), R.rot.length === 1 && R.opens.some(x => x === "ADA-USD▲:ok"));
   R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU] }), {}, 1);
   T("1.13: (control) the candidate is priced and moves with the day, the stock class is exactly full → ONE position rotated in profit and the candidate opened in the same pass: rot " + R.rot.join(" ") + " · opens " + R.opens.join(" ") + " · left " + R.tks,
     R.rot.length === 1 && R.opens.some(x => x === "MU▲:ok") && R.tks.split(",").includes("MU") && R.tks.split(",").length === 3); }
