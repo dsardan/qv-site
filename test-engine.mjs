@@ -223,7 +223,12 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   EB.check(pB, 101.2, t12 + 1000); T("1.6: break-even is on disk at once", EB.allPos()[0].be === 1 && Math.abs(EB.allPos()[0].stop - 100.2) < 1e-9);
   EB.check(pB, 101.26, t12 + 2000); const st1 = pB.stop; T("1.6: a trail step of 0.05 % is held in memory…", Math.abs(st1 - 101.26 * 0.99) < 1e-9 && Math.abs(EB.allPos()[0].stop - 100.2) < 1e-9 && EB.state(t12 + 2000).positions[0].stop === st1);
   EB.check(pB, 101.5, t12 + 3000); T("1.6: …a move of 0.1 % from the stored stop is written at once", Math.abs(EB.allPos()[0].stop - 101.5 * 0.99) < 1e-9);
-  EB.check(pB, 101.52, t12 + 4000); EB.flush(t12 + 4000 + 61000); T("1.6: …and a smaller one within a minute", Math.abs(EB.allPos()[0].stop - 101.52 * 0.99) < 1e-9);
+  EB.check(pB, 101.52, t12 + 4000); EB.flush(t12 + 4000 + 301000); T("1.6: …and a smaller one within 5 minutes", Math.abs(EB.allPos()[0].stop - 101.52 * 0.99) < 1e-9);
+  // the phone's own trailing: 60 open-book stops creep 0.02 % on every sync for an hour
+  { const EC = new QVEngine(ctxOf(), {}); EC.seatsN = 1; const mk60 = (k) => { const a = []; for (let i = 0; i < 60; i++) a.push({ id: "open|k" + i, book: "open", tk: "S" + i, side: 1, qty: 2, entry: 50, stop: 49 + k * 0.01, sp: 2, ts: t12 }); return a; };
+    await EC.sync({ positions: mk60(0) }, t12); const wc0 = EC.budget().rows; let sC = null; for (let k = 1; k <= 127; k++) sC = await EC.sync({ positions: mk60(k) }, t12 + k * 30000);
+    const wc = EC.budget().rows - wc0, disk = EC.allPos()[0].stop;
+    T("1.6: 60 stops creeping 0.02 % per sync for an hour (7 620 changed stops) write " + wc + " rows — at once only every 0.1 %, the rest with the 5-minute flush (1.5 wrote every one); the answer has the exact stop, the disk is never 0.1 % behind", wc <= 60 * 40 && wc >= 60 * 20 && Math.abs(sC.positions[0].stop - 50.27) < 1e-9 && 50.27 - disk < 0.0501 && 50.27 - disk >= 0); console.log("   creeping stops: rows written", wc, "disk", disk); }
   // j) the server never loosens a strict stop (the break-even step did)
   const EJ = new QVEngine(ctxOf(), {}); await EJ.sync({ positions: [mkP(1, { stop: 101.5, sp: 2 })] }, t12); const pJ = EJ.cached()[0];
   let cJ = EJ.check(pJ, 102.1, t12 + 1000);

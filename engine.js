@@ -21,7 +21,7 @@ export const ENGINE_VERSION = "1.6";
 // 1.6 (review by two specialists 3.12, owner «Да, вторую»): 1.5 metered only the requests. Cloudflare's free plan has two more daily limits a Durable Object
 // spends: SQLite rows written (100 000; every setAlarm is one row) and duration (13 000 GB-s; an open price stream is billed for every second). 1.5 rewrote
 // every position on every sync and every tick and three meta rows per tick. Now: every list lives in memory, a row is written only when it changed (a moved
-// stop at once when it moved 0.1 %, otherwise within a minute; a new peak within 5 minutes; the heartbeat and the counters once a minute), and the three
+// stop at once when it is 0.1 % away from the stored one, smaller moves and a new peak within 5 minutes; the heartbeat and the counters once a minute), and the three
 // limits are metered together — the fullest one decides the tier: 85 % → ticks every 30 s, no new entries, less on disk; 95 % (duration 90 %) → the price
 // stream closes; 100 % → LOCAL until 00:00 UTC. Local mode: the phone's sync that finds the engine local is still served in full (closes, server opens,
 // «local until», the server's clock) — the line is usually crossed by a tick, not by a sync; the counters are written at every tier change so an eviction
@@ -30,7 +30,7 @@ export const ENGINE_VERSION = "1.6";
 // older mark never replaces a newer one, a mark without a valid stop is ignored; the server never loosens a strict stop by its own break-even step; an id
 // reused by a new position inherits nothing and is not blocked by the old position's close.
 const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
-const HB_MS = 60000, FLUSH_STOP_MS = 60000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
+const HB_MS = 60000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
 const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss]);
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
@@ -118,7 +118,7 @@ export function rank(C) { const gr = g => g === "A" ? 0 : (g === "B" ? 1 : 2); r
 // --- one user's engine
 const UPSERT = "INSERT INTO meta (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
 const noTmp = (k, v) => (k[0] === "_" ? undefined : v);                                                     // «_…» fields live in memory only
-const coreOf = (p) => JSON.stringify(p, (k, v) => (k[0] === "_" || k === "last" || k === "pk" || k === "pkTs") ? undefined : v);   // what must be on disk at once
+const coreOf = (p) => JSON.stringify(p, (k, v) => (k[0] === "_" || k === "last" || k === "pk" || k === "pkTs" || k === "stop") ? undefined : v);   // what must be on disk at once (the stop: see far())
 const sameDeal = (a, b) => !!a && !!b && a.tk === b.tk && a.side === b.side && Math.abs(a.entry - b.entry) <= 1e-9 * Math.max(1, Math.abs(b.entry));   // one id, one position: ticker, side, entry
 const dayOf = (now) => new Date(now).toISOString().slice(0, 10);
 const envNum = (env, k, def, cap) => { const e = +(env && env[k]); return Math.min(e > 0 && isFinite(e) ? e : def, cap); };   // 1.6: a missing / non-numeric / ≤ 0 setting → the default; never above the cap
@@ -143,6 +143,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
   save(p) { this.cached(); const j = JSON.stringify(p, noTmp), had = this.saved.has(p.id); p._d = 0; if (had && this.saved.get(p.id) === j) return 0;
     if (had) this.x("UPDATE pos SET j=? WHERE id=?", j, p.id); else this.x("INSERT OR REPLACE INTO pos (id,j) VALUES (?,?)", p.id, j);
     this.saved.set(p.id, j); this.savedCore.set(p.id, coreOf(p)); this.savedStop.set(p.id, p.stop); return 1; }
+  far(p) { const s = this.savedStop.get(p.id); return p.stop !== s && !(Math.abs(p.stop - s) / p.entry * 100 < STOP_NOW_PCT); }   // the stop is 0.1 % of the entry (or more) away from the one on disk
   drop(id) { const P = this.cached(), i = P.findIndex(p => p.id === id); if (i >= 0) P.splice(i, 1); if (this.saved.has(id) || i >= 0) this.x("DELETE FROM pos WHERE id=?", id); this.saved.delete(id); this.savedCore.delete(id); this.savedStop.delete(id); }
   closedMap() { if (!this.closedM) { this.closedM = new Map(); this.sql.exec("SELECT j FROM closed ORDER BY ts").toArray().forEach(r => { const c = JSON.parse(r.j); this.closedM.set(c.id, c); }); } return this.closedM; }
   putClosed(c, now) { this.x("INSERT OR REPLACE INTO closed (id,j,ts) VALUES (?,?,?)", c.id, JSON.stringify(c), now); const M = this.closedMap(); M.delete(c.id); M.set(c.id, c); }
@@ -217,10 +218,12 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
         const be = (o.be || p.be) ? 1 : 0, own = (o.own === 1 || p.own === 1) ? 1 : 0, ownTs = edit ? p.ownTs : oTs;   // an owner's position stays one until it is closed; an older mark never replaces a newer one
         Object.assign(o, p, { pk, stop, be }); if (own) { o.own = 1; o.ownTs = ownTs || p.ownTs || 0; } else { delete o.own; delete o.ownTs; }
         if (nots && p.book !== "strict") o.ts = ts0;
-        if (coreOf(o) !== this.savedCore.get(o.id)) this.save(o); else if (o.pk !== pk0 && !o._d) o._d = 1; }   // on disk only what changed (1.5 rewrote every position on every sync)
+        if (coreOf(o) !== this.savedCore.get(o.id) || this.far(o)) this.save(o);                         // on disk only what changed (1.5 rewrote every position on every sync)
+        else if (o.stop !== this.savedStop.get(o.id)) o._d = 2; else if (o.pk !== pk0 && !o._d) o._d = 1; }   // a phone's trailing stop creeping by less than 0.1 %: with the next flush, like the server's own
       else { this.cached().push(p); this.save(p); }
       keep.add(p.id); });
     this.cached().slice().forEach(p => { if (!keep.has(p.id)) this.drop(p.id); });                       // the phone closed it
+    this.flush(now);
     const en = body.enabled === false ? 0 : 1; if (en !== this.enabled() || !this.enSet) { this.en = en; this.enSet = true; this.m("enabled", en); }
     const B = this.budget(); this.hb.lastSync = now; this.hb.wait = B.local ? 1 : 0;                      // the phone is here: the copy is fresh again
     if (!en) { this.stopStream("switched off on the phone"); this.wakeAt = 0; if (this.ctx.storage.deleteAlarm) { try { this.rows(1); await this.ctx.storage.deleteAlarm(); } catch (e) {} } }
@@ -256,8 +259,8 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     p.last = px; if (p.pk !== pk0) p.pkTs = now;
     if (X) { const c = { id: p.id, book: p.book, tk: p.tk, side: p.side, qty: p.qty, entry: p.entry, px: X.px, why: X.why, by: p.by, ts: now, net: +(p.side * (X.px - p.entry) * p.qty).toFixed(2), src: "server", origin: p.src || "phone", lat: p._lat, stop0: st0, own: p.own === 1 ? 1 : 0 };
       this.putClosed(c, now); this.drop(p.id); return c; }
-    // on disk at once: break-even and a stop that moved 0.1 % of the entry away from the stored one; smaller moves within a minute, a new peak within 5 minutes
-    if (p.be !== be0 || (p.stop !== st0 && !(Math.abs(p.stop - (this.savedStop.has(p.id) ? this.savedStop.get(p.id) : NaN)) / p.entry * 100 < STOP_NOW_PCT))) this.save(p);
+    // on disk at once: break-even and a stop that is 0.1 % of the entry away from the stored one; smaller moves and a new peak within 5 minutes
+    if (p.be !== be0 || (p.stop !== st0 && this.far(p))) this.save(p);
     else if (p.stop !== st0) p._d = 2; else if (p.pk !== pk0 && !p._d) p._d = 1;
     return null; }
   flush(now, all) { const slow = this.budget().slow, fs = all || now - (this.flS || 0) >= (slow ? 5 : 1) * FLUSH_STOP_MS || now < (this.flS || 0), fp = all || now - (this.flP || 0) >= (slow ? 3 : 1) * FLUSH_PK_MS || now < (this.flP || 0); let n = 0;
