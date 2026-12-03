@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.11");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.12");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -545,4 +545,23 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
     c0.maxStk === 0 && c0.maxCr === 0 && c1.maxStk === 12 && c1.maxCr === 8 && c2.maxStk === 12 && c2.maxCr === 0);
   { const E = new QVEngine(ctxOf(), {}); E.seatsN = 1; await E.sync({ ot: 1, positions: [], plan: Object.assign({}, planR, { maxStk: 0, maxCr: 0 }) }, t16); const D = await E.drive(t16 + 10 * 60000, mkF(t16 + 10 * 60000));
     T("1.11: with 0 slots in the plan and the phone away the server opens nothing (1.10 opened MU): " + (D.opens.join(" ") || "–"), D.away === true && !E.cached().some(p => p.tk === "MU")); } }
+// 17) 1.12 — the tickers the phone holds itself (plan.busy): never opened by the server, and a change of the list reaches the disk at once
+{ const t17 = Date.parse("2026-12-03T17:00:00Z");
+  const mkF = (now) => async (u) => { u = String(u); if (u.includes("binance")) return new Response("[]"); const tk = decodeURIComponent(u.split("/chart/")[1].split("?")[0]); if (tk !== "MU") return new Response("{}", { status: 404 });
+    return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 100, regularMarketTime: (now - 60000) / 1000, chartPreviousClose: 98 } }] } })); };
+  const MU = { tk: "MU", side: 1, mv: 9, grade: "A", src: "scan" }, base = { goal: 400, min: 30, slot: 1000, maxStk: 11, maxCr: 8, dayLoss: 200 };
+  const ctx = ctxOf(), E = new QVEngine(ctx, {}); E.seatsN = 1;
+  await E.sync({ ot: 1, positions: [], plan: Object.assign({}, base, { busy: ["ZZ"], cand: [MU] }) }, t17);                                  // the Constructor holds ZZ; MU is a candidate
+  await E.sync({ ot: 1, positions: [], plan: Object.assign({}, base, { busy: ["mu", "MU", "bad ticker!"], cand: [] }) }, t17 + 60000);       // a minute later it holds MU instead: the same number of positions, the same slots
+  const E2 = new QVEngine(ctx, {}); E2.seatsN = 1;                                                                                           // the object left memory: the plan comes from the disk
+  T("1.12: the list of tickers the phone holds itself is cleaned (upper case, no duplicates, no malformed entry) and reaches the disk at once though the slots did not change (1.11: the disk kept the plan of a minute before, with MU as a candidate): " + JSON.stringify((E2.planO() || {}).busy) + " / cand " + ((E2.planO() || {}).cand || []).length,
+    JSON.stringify((E2.planO() || {}).busy) === '["MU"]' && ((E2.planO() || {}).cand || []).length === 0);
+  const D = await E2.drive(t17 + 10 * 60000, mkF(t17 + 10 * 60000));
+  T("1.12: …so with the phone away the server does not open MU: " + (D.opens.join(" ") || "–") + " / " + D.why, D.away === true && !E2.cached().some(p => p.tk === "MU"));
+  const E3 = new QVEngine(ctxOf(), {}); E3.seatsN = 1; await E3.sync({ ot: 1, positions: [], plan: Object.assign({}, base, { busy: ["MU"], cand: [MU] }) }, t17);
+  const D3 = await E3.drive(t17 + 10 * 60000, mkF(t17 + 10 * 60000));
+  T("1.12: a candidate in a ticker of that list is never opened, even when the plan itself still offers it (1.11 opened MU into a position the phone holds itself): " + (D3.opens.join(" ") || "–"), D3.away === true && !E3.cached().some(p => p.tk === "MU"));
+  const E4 = new QVEngine(ctxOf(), {}); E4.seatsN = 1; await E4.sync({ ot: 1, positions: [], plan: Object.assign({}, base, { cand: [MU] }) }, t17);
+  const D4 = await E4.drive(t17 + 10 * 60000, mkF(t17 + 10 * 60000));
+  T("1.12: (control) a plan without the list (15.12.991 and older) works as before: MU opened: " + D4.opens.join(" "), E4.cached().some(p => p.tk === "MU") && JSON.stringify(E4.planO().busy) === "[]"); }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);

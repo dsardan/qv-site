@@ -5,7 +5,7 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.11";
+export const ENGINE_VERSION = "1.12";
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -65,12 +65,15 @@ export const ENGINE_VERSION = "1.11";
 //    owner had switched off whenever the phone was away. A packet without the field (an older build) changes nothing.
 //  · a plan's maxStk / maxCr of 0 mean «no free slot» (1.10 read 0 as «not given» → 12 and 8). 15.12.992 lowers them by the positions it does not send here
 //    (pairs, grid, Constructor, carry — they have their own exits) so the server's count of free slots stays what it was.
+// 1.12 (review of 15.12.992, 3.12): the plan carries busy — the tickers of the positions the phone does not send. The server never opens in one of them, and a
+// change of that list is written to disk at once: the candidates on disk are up to 5 minutes old, and with the same number of such positions (one closed, one
+// opened in another ticker) the slots did not change, so the stored plan still offered the ticker that had just become busy.
 // 1.10 (owner 3.12 15:57 «Исправляй»): a sync carries the phone's session id and the number of the sync in it (sq, 15.12.991+). A packet older than one
 // already taken from the same session is not applied at all — it describes the phone as it was (a late packet of a phone whose clock runs ahead could put
 // an older owner's edit back, known since 1.8). Its answer says late = 1. A new session (the app restarted) starts its own count.
 const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
 const HB_MS = 60000, SYNC_LAG_MS = 60000, OWN_PK_MS = 60000, OWN_GONE_MS = 45000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
-const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss]);
+const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss, (p.busy || []).join(",")]);   // 1.12: a change of the tickers the phone holds itself is written at once
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
@@ -152,7 +155,8 @@ export function cleanPlan(p) {
       const side = c.side > 0 ? 1 : (c.side < 0 ? -1 : 0); if (!side) return null; const g = String(c.grade || "").toUpperCase().slice(0, 2);
       return { tk, side, mv: +c.mv || 0, grade: g, stop: +c.stop > 0 ? +c.stop : null, tgt: +c.tgt > 0 ? +c.tgt : null, src: String(c.src || "scan").slice(0, 12) }; }).filter(Boolean);
   return { goal: goal > 0 ? goal : 0, min, slot: Math.max(50, Math.min(20000, +p.slot || 900)), maxStk: slots(p.maxStk, 12), maxCr: slots(p.maxCr, 8),
-           dayLoss: Math.max(0, +p.dayLoss || 0), cand: C, ts: +p.ts || 0 };
+           dayLoss: Math.max(0, +p.dayLoss || 0), cand: C, ts: +p.ts || 0,
+           busy: [...new Set((Array.isArray(p.busy) ? p.busy : []).slice(0, 60).map(x => String(x || "").toUpperCase()).filter(x => /^[A-Z0-9.^=\-]{1,24}$/.test(x)))].sort() };   // 1.12
 }
 export function rank(C) { const gr = g => g === "A" ? 0 : (g === "B" ? 1 : 2); return C.slice().sort((a, b) => (gr(a.grade) - gr(b.grade)) || (Math.abs(b.mv) - Math.abs(a.mv))); }
 
@@ -367,7 +371,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const W = this.win(now); D.win = W;
     if (pl.dayLoss > 0 && W.day <= -pl.dayLoss) { D.why = "day loss limit"; return D; }
     if (W.net >= W.goal) { D.why = "window goal reached: keep positions, no new entries"; return D; }
-    const P = this.cached().filter(p => p.book === "strict"), held = new Set(P.map(p => p.tk)); let nStk = P.filter(p => !/-USD$/.test(p.tk)).length, nCr = P.length - nStk;
+    const P = this.cached().filter(p => p.book === "strict"), held = new Set(P.map(p => p.tk).concat(pl.busy || [])); let nStk = P.filter(p => !/-USD$/.test(p.tk)).length, nCr = P.length - nStk;   // 1.12: held + the tickers the phone holds itself and does not send (pairs, grid, Constructor, carry)
     const hk = Math.floor(now / 3600e3), H = h.oh && h.oh.h === hk ? h.oh : { h: hk, n: 0 };
     let free = Math.max(0, pl.maxStk - nStk) + Math.max(0, pl.maxCr - nCr), room = Math.min(MAX_OPENS_TICK, MAX_OPENS_HOUR - H.n);
     const C = rank(pl.cand.filter(c => !held.has(c.tk) && (c.grade === "A" || c.grade === "B" || c.src === "crypto") && (c.src === "crypto" || Math.abs(c.mv) >= 3)));
