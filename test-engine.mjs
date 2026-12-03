@@ -595,6 +595,8 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
   T("1.13: the same for crypto: over-full by one (2 held, 1 slot), a crypto candidate priced and with the day → nothing rotated: rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "ETH-USD,SOL-USD");
   R = await run(Object.assign({}, base, { maxStk: 0, maxCr: 2, cand: [ADA] }), { ada: 1 }, 1, [pos("ETH-USD", 3000), pos("SOL-USD", 150)]);
   T("1.13: (control) crypto exactly full (2 of 2), the crypto candidate can be opened → one rotated in profit, ADA opened: rot " + R.rot.join(" ") + " · " + R.opens.join(" "), R.rot.length === 1 && R.opens.some(x => x === "ADA-USD▲:ok"));
+  R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU, ADA] }), { ada: 1, noMu: 1 });
+  T("1.14: a stock AND a crypto candidate are offered, only the crypto one is priced and with the day, and only stocks are stalled → no stock is rotated for the crypto candidate (the quotes are asked, the classes are kept apart after the answer too): rot " + (R.rot.join(" ") || "–"), R.rot.length === 0 && R.tks === "BTC-USD,HON,NOW");
   R = await run(Object.assign({}, base, { maxStk: 2, maxCr: 1, cand: [MU] }), {}, 1);
   T("1.13: (control) the candidate is priced and moves with the day, the stock class is exactly full → ONE position rotated in profit and the candidate opened in the same pass: rot " + R.rot.join(" ") + " · opens " + R.opens.join(" ") + " · left " + R.tks,
     R.rot.length === 1 && R.opens.some(x => x === "MU▲:ok") && R.tks.split(",").includes("MU") && R.tks.split(",").length === 3); }
