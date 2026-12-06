@@ -902,13 +902,6 @@ function volatilityTails(closesIn,opts){
 root.__gateInternals={ljungBox:ljungBox};
 
 /* ---------- DATA FEED (reuse app's smartFetch; else proxy fallback) ---------- */
-function withProxies(url){return [url,'https://corsproxy.io/?url='+encodeURIComponent(url),'https://api.allorigins.win/raw?url='+encodeURIComponent(url)];}
-async function rawFetch(url){
-  if(typeof root.smartFetch==='function'){ try{ var r=await root.smartFetch(url,{cache:'no-store'}); if(r&&r.ok) return await r.text(); }catch(e){} }
-  var cands=withProxies(url);
-  for(var i=0;i<cands.length;i++){ try{ var res=await fetch(cands[i],{cache:'no-store'}); if(res.ok) return await res.text(); }catch(e){} }
-  throw new Error('fetch_failed');
-}
 function _closesFrom(d){
   if(!d) return null;
   var arr = Array.isArray(d) ? d : (d.rows||d.ohlc||d.data||d.candles||d.series||d.points||d.prices||null);
@@ -960,18 +953,8 @@ async function fetchCloses(sym){
   // 2) other exposed app feeds
   if(E&&typeof E.fetchHistory==='function'){ try{ var d2=await E.fetchHistory(sym); var c2=_closesFrom(d2); if(c2&&c2.length>=60) return c2; }catch(e){} }
   if(typeof root.fetchStooq==='function'){ try{ var d3=await root.fetchStooq(sym); var c3=_closesFrom(d3); if(c3&&c3.length>=60) return c3; }catch(e){} }
-  // 3) last resort: raw Stooq CSV via smartFetch / proxies
-  var s = sym.indexOf('.')>=0 ? sym.toLowerCase() : sym.toLowerCase()+'.us';
-  var url='https://stooq.com/q/d/l/?s='+s+'&i=d&_='+Date.now();
-  var text=await rawFetch(url);
-  var lines=(text||'').trim().split('\n'); if(lines.length<40) throw new Error('нет данных (проверь тикер: US без суффикса, иначе с суффиксом)');
-  lines.shift();
-  var closes=[];
-  var _bb=[];
-  for(var j=0;j<lines.length;j++){var p=lines[j].split(',');var c=parseFloat(p[4]);var v=parseFloat(p[5]);if(isFinite(c)&&c>0){closes.push(c);_bb.push({c:c,v:(isFinite(v)&&v>0)?v:0});}}
-  try{ _BARS[sym]=_bb; _META[sym]={asOf:(function(){var L=lines[lines.length-1]||"";var d0=L.split(",")[0];var t=Date.parse(d0+"T20:00:00Z");return isFinite(t)?t:null;})(),marketState:"CLOSED",transport:"stooq",bars:closes.length,isFund:false}; }catch(_b){}
-  if(closes.length<60) throw new Error('слишком короткая история (<60 дней)');
-  return closes;
+  // Stooq CSV needs an API key since 03.2026 (vc929): no request is made, no proxy or breaker noise
+  throw new Error('нет данных (Stooq отключён: нужен API-ключ)');
 }
 
 /* ---------- LOCALIZATION (reuse app's _TL if present) ---------- */
@@ -1866,9 +1849,9 @@ function renderMC(container,sym,closes){container.innerHTML='';
 function T3(a){var r=a[LANG==="he"?1:LANG==="en"?2:0]||a[0]; try{ return root.QEX?root.QEX.tr(r,LANG):r; }catch(e){ return r; }}
 var QVHELP=[
  {c:["Основы","יסודות","Basics"],t:["Что это","מה זה","What it is"],b:[
-  "QUANT EDGE — аналитика акций на устройстве: волны Эллиота, Фибоначчи, индикаторы + статистический движок риска и вероятностей. Прогноз даётся только при подтверждении вне выборки; иначе — воздержание.",
-  "QUANT EDGE — ניתוח מניות במכשיר: גלי אליוט, פיבונאצ׳י, אינדיקטורים + מנוע סטטיסטי לסיכון והסתברות. תחזית ניתנת רק כשהיא מאושרת מחוץ למדגם; אחרת — הימנעות.",
-  "QUANT EDGE — on-device stock analytics: Elliott Waves, Fibonacci, indicators + a statistical risk/probability engine. A forecast is given only when confirmed out-of-sample; otherwise it abstains."]},
+  "QuantView — аналитика акций на устройстве: волны Эллиота, Фибоначчи, индикаторы + статистический движок риска и вероятностей. Прогноз даётся только при подтверждении вне выборки; иначе — воздержание.",
+  "QuantView — ניתוח מניות במכשיר: גלי אליוט, פיבונאצ׳י, אינדיקטורים + מנוע סטטיסטי לסיכון והסתברות. תחזית ניתנת רק כשהיא מאושרת מחוץ למדגם; אחרת — הימנעות.",
+  "QuantView — on-device stock analytics: Elliott Waves, Fibonacci, indicators + a statistical risk/probability engine. A forecast is given only when confirmed out-of-sample; otherwise it abstains."]},
  {c:["Основы","יסודות","Basics"],t:["Уровни D / S / N","רמות D / S / N","D / S / N tiers"],b:[
   "D — есть направление (edge пережил проверку вне выборки): прогноз+интервал. S — только риск (структура в волатильности, не в направлении). N — нет структуры: движок воздерживается (законный ответ).",
   "D — יש כיוון (edge שרד מבחן מחוץ למדגם): תחזית+טווח. S — סיכון בלבד (מבנה בתנודתיות, לא בכיוון). N — אין מבנה: המנוע נמנע (תשובה לגיטימית).",
@@ -1946,9 +1929,9 @@ var QVHELP=[
   "מודל foundation חיצוני לתחזית (לפי URL בשדה). קוונטילים → הסתברויות, אנסמבל עם Fokker–Planck, שער הסכמת כיוון. אין משקלים באפליקציה.",
   "External forecast foundation model (by URL in the field). Quantiles → probabilities, an ensemble with Fokker–Planck, a direction-agreement gate. No weights in the app."]},
  {c:["Данные","נתונים","Data"],t:["Релей и источники","ריליי ומקורות","Relay & sources"],b:[
-  "Цены (Stooq) — напрямую. Yahoo/Finviz/новости/Wikipedia блокируют браузер (CORS) → нужен релей (Cloudflare Worker), адрес в Σ-панели. Без него часть источников недоступна.",
-  "מחירים (Stooq) — ישירות. Yahoo/Finviz/חדשות/Wikipedia חוסמים דפדפן (CORS) → צריך ריליי (Cloudflare Worker), כתובת בפאנל Σ. בלעדיו חלק מהמקורות לא זמינים.",
-  "Prices (Stooq) — direct. Yahoo/Finviz/news/Wikipedia block the browser (CORS) → you need a relay (Cloudflare Worker), URL in the Σ panel. Without it some sources are unavailable."]},
+  "Цены: акции — Yahoo через релей, крипто — Binance (Stooq отключён: нужен API-ключ). Yahoo/Finviz/новости/Wikipedia блокируют браузер (CORS) → нужен релей (Cloudflare Worker), адрес в Σ-панели. Без него часть источников недоступна.",
+  "מחירים: מניות — Yahoo דרך ריליי, קריפטו — Binance (Stooq כבוי: דרוש מפתח API). Yahoo/Finviz/חדשות/Wikipedia חוסמים דפדפן (CORS) → צריך ריליי (Cloudflare Worker), כתובת בפאנל Σ. בלעדיו חלק מהמקורות לא זמינים.",
+  "Prices: stocks via Yahoo through the relay, crypto via Binance (Stooq off: needs an API key). Yahoo/Finviz/news/Wikipedia block the browser (CORS) → you need a relay (Cloudflare Worker), URL in the Σ panel. Without it some sources are unavailable."]},
  {c:["Проблемы","תקלות","Troubleshoot"],t:["Нет данных / пустой скан","אין נתונים / סריקה ריקה","No data / empty scan"],b:[
   "Обычно релей не задеплоен или упал («CORS relay layer down»), прямой источник недоступен. Задайте релей в Σ; проверьте связь. Тяжёлые сканы фетчат много котировок.",
   "בד״כ הריליי לא פרוס או נפל («CORS relay layer down»), מקור ישיר לא זמין. הגדר ריליי ב-Σ; בדוק חיבור. סריקות כבדות מושכות הרבה ציטוטים.",
@@ -2240,7 +2223,7 @@ function build(){
   hbtn.addEventListener('click',function(){ var o=_qvHelpOverlay(); o.style.display='flex'; });
   hd.appendChild(hbtn);
   var x=el('button','qvs-x','✕');hd.appendChild(x);sheet.appendChild(hd);
-  try{ var _cp=el('div'); _cp.textContent='© 2026 Daniel Saricov · QUANT EDGE · All rights reserved';
+  try{ var _cp=el('div'); _cp.textContent='© 2026 Daniel Saricov · QuantView · All rights reserved';
     _cp.style.cssText='font-family:monospace;font-size:8.5px;color:'+DIM+';text-align:center;padding:4px 0 2px;opacity:.8;';
     sheet.appendChild(_cp); }catch(e){}
   var row=el('div','qvs-row');
