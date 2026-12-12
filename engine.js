@@ -5,7 +5,13 @@
 // time exit only in profit, open exchange only). A position the server closes is reported to the phone on its next sync.
 // Stale prices never trigger an exit (a quote older than 15 min is ignored: market closed / feed down). No keys, no orders to anyone.
 
-export const ENGINE_VERSION = "1.14";
+export const ENGINE_VERSION = "1.15";
+// 1.15 (owner 12.12.2026 «Используй мой компьютер как сервер»; chose «Комп ведёт счёт телефона, когда тот спит» and «Через мой Cloudflare»): the owner's Windows
+// program (QuantView Desktop) is a price helper of this engine. It POSTs /engine/pc with the phone's token and its own fresh prices of the tickers this engine
+// holds (Binance / Yahoo from the PC: no Doze, no Cloudflare budget). Each price runs the SAME check as the engine's own tick (stop, break-even, trail, target,
+// the owner's stop and its take-over while the phone is away) — nothing new decides here. While the PC fed prices in the last 45 s the engine opens no price
+// stream and runs no price tick of its own (the alarm becomes a 30-s watchdog); when the PC goes quiet the engine resumes its own ticks by itself.
+// A PC price older than 60 s is ignored (the PC sends its age; its own clock is never trusted). The PC never opens or closes anything itself.
 // 1.2 (owner 2.12 00:27 «Стопы на сервере должны быть быстры насколько это возможно»): crypto stops are checked on EVERY best-price change of a live
 // Binance stream (!miniTicker@arr over WebSocket: one message per second for every changed coin; vc 1.3 — bookTicker per coin used up the Free plan):
 // stocks: one batched Yahoo quote every 5 s (Yahoo has no free stream; faster polling gets blocked). The alarm (5 s) is the watchdog:
@@ -83,6 +89,7 @@ export const ENGINE_VERSION = "1.14";
 const DAY_LIMIT = 100000, ROWS_LIMIT = 100000, DUR_LIMIT = 13000, GB = 0.128, LOCAL_WAKE_MS = 10 * 60000, FINAL_SYNCS = 3;
 const HB_MS = 60000, SYNC_LAG_MS = 60000, OWN_PK_MS = 60000, OWN_GONE_MS = 45000, FLUSH_STOP_MS = 300000, FLUSH_PK_MS = 300000, VIZ_SAVE_MS = 300000, PLAN_SAVE_MS = 300000, CLEAN_MS = 3600e3, STOP_NOW_PCT = 0.1;
 const planKey = (p) => JSON.stringify([p.goal, p.min, p.slot, p.maxStk, p.maxCr, p.dayLoss, (p.busy || []).join(",")]);   // 1.12: a change of the tickers the phone holds itself is written at once
+const PC_FRESH_MS = 45000, PC_PX_MS = 60000, PC_TICK_MS = 30000;
 const MAX_USERS = 5, TICK_MS = 5000, DRIVE_MS = 30000, WS_STALE_MS = 15000, FLUSH_MS = 5000, STALE_MS = 15 * 60000, IDLE_STOP_MS = 7 * 864e5, KEEP_CLOSED_MS = 3 * 864e5;
 const TOKEN = /^[a-f0-9]{32}$/;
 // 1.1 (owner 2.12 00:06 «Да» to «сервер сам стремится к цели, меняет активы»): while the phone is away (no sync for AWAY_MS) the server
@@ -302,14 +309,14 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
 
   state(now) { now = now || Date.now(); const h = this.load(now);
     return { ok: true, v: ENGINE_VERSION, now, positions: this.cached().map(p => JSON.parse(JSON.stringify(p, noTmp))), closes: [...this.closedMap().values()],
-             lastTick: h.lastTick || 0, lastPrices: h.lastPrices || 0, ticks: h.ticks || 0, lastSync: h.lastSync || 0, enabled: this.enabled(), ot: h.ot === 1 ? 1 : 0, tickMs: this.tickMs(this.budget()),
+             lastTick: h.lastTick || 0, lastPrices: h.lastPrices || 0, ticks: h.ticks || 0, lastSync: h.lastSync || 0, pcAt: this.pcAt || h.pcAt || 0, enabled: this.enabled(), ot: h.ot === 1 ? 1 : 0, tickMs: this.tickMs(this.budget()),
              budget: this.budget(), stream: { on: !!this.ws, syms: this.wsSyms || "", lastMsgAgoMs: this.wsLast ? now - this.wsLast : null, msgs: this.wsMsgs || 0, opens: h.wsOpens || 0, closes: h.streamCloses || 0 }, win: this.win(now), drive: this.driveD || null };
   }
 
-  async tick(now, fetcher) {
+  async tick(now, fetcher, skip) {
     now = now || Date.now(); const h = this.load(now), P = this.cached(); if (!P.length) return { n: 0 };
     const streamOk = this.ws && now - (this.wsLast || 0) < WS_STALE_MS;
-    const tks = [...new Set(P.map(p => p.tk))].filter(t => !(streamOk && /-USD$/.test(t)));   // crypto from the stream while it is alive
+    const tks = [...new Set(P.map(p => p.tk))].filter(t => !(streamOk && /-USD$/.test(t)) && !(skip && skip.has(t)));   // 1.15: tickers the PC priced just now are skipped   // crypto from the stream while it is alive
     const px = tks.length ? await prices(tks, fetcher || fetch, now) : {}; let n = 0, priced = 0;
     P.slice().forEach(p => { const q = px[p.tk]; if (!q) return; priced++; if (this.check(p, q.px, now)) n++; });
     this.flush(now);
@@ -424,14 +431,24 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const t0 = Date.now(); this.load(t0); this.wakeAt = 0; this.bill(1, t0); let B = this.budget();
     if (B.local) { await this.rest(B); this.saveHb(t0, true); return; }                                 // local until the limit resets: nothing more is spent
     if (this.enabled() === 0 || t0 - (this.hb.lastSync || 0) > IDLE_STOP_MS) { this.stopStream("switched off / phone gone a week"); this.flush(t0, true); this.saveHb(t0, true); return; }
-    try { await this.ensureStream(t0); } catch (e) {}
-    try { await this.tick(t0); } catch (e) {}
+    const pcOn = this.pcOn(t0);                                                                          // 1.15: the owner's PC feeds the prices → no stream, no own tick
+    if (pcOn) { this.stopStream("pc helper feeds the prices"); const done = new Set(Object.keys(this.pcPx || {}).filter(tk => t0 - this.pcPx[tk] < PC_FRESH_MS));   // a ticker the PC did not price (a failed quote) is priced here as before
+      if (this.cached().some(p => !done.has(p.tk))) { try { await this.tick(t0, undefined, done); } catch (e) {} } }
+    else { try { await this.ensureStream(t0); } catch (e) {} try { await this.tick(t0); } catch (e) {} }
     if (t0 - (this.lastDrive || 0) >= DRIVE_MS || t0 < (this.lastDrive || 0)) { this.lastDrive = t0; try { await this.drive(t0); } catch (e) {} }
     const t1 = Date.now(); this.dur(t1, t1 - t0); B = this.budget();
     if (B.local) { await this.rest(B); this.saveHb(t1, true); return; }
-    if (this.cached().length || this.planO()) await this.setAlarm(t1 + this.tickMs(B)); else this.stopStream("nothing to hold");
+    if (this.cached().length || this.planO()) await this.setAlarm(t1 + (pcOn ? Math.max(PC_TICK_MS, this.tickMs(B)) : this.tickMs(B))); else this.stopStream("nothing to hold");
     this.saveHb(t1);
   }
+
+  // --- 1.15: the owner's PC as the price helper
+  pcOn(now) { const a = this.pcAt || (this.hb && this.hb.pcAt) || 0; return a > 0 && now - a < PC_FRESH_MS && now >= a; }
+  async pcFeed(body, now) { this.load(now); const px = (body && typeof body.px === "object" && body.px) || {}; let n = 0, priced = 0;
+    this.pcPx = this.pcPx || {}; this.cached().slice().forEach(p => { const q = px[p.tk]; if (!q || !(+q.px > 0)) return; const age = q.age != null ? +q.age : now - (+q.t || 0); if (!(age >= 0) || age > PC_PX_MS) return; if (+p.last > 0 && Math.abs(+q.px / +p.last - 1) > 0.2) { this.hb.pcOdd = (this.hb.pcOdd || 0) + 1; return; }   /* a price 20 % away from the last one seen is not acted on */ this.pcPx[p.tk] = now;   /* the PC says how old its price is (no clock skew); t (its clock) is the fallback */ priced++; if (this.check(p, +q.px, now)) n++; });
+    this.flush(now); this.pcAt = now; this.hb.pcAt = now; this.hb.pcN = (this.hb.pcN || 0) + 1; if (priced) { this.hb.lastPrices = now; this.hb.lastTick = now; this.hb.ticks = (this.hb.ticks || 0) + 1; }
+    if (this.enabled() !== 0 && this.cached().length) { const a = await this.ctx.storage.getAlarm(); if (!a) await this.setAlarm(now + PC_TICK_MS); }   // the watchdog stays armed
+    return Object.assign(this.state(now), { pc: { n, priced, away: this.away(now) ? 1 : 0 } }); }
 
   async fetch(request) {
     const url = new URL(request.url), t0 = Date.now(); this.load(t0); const sn = Math.floor(+request.headers.get("x-qv-seats") || 0);
@@ -443,6 +460,7 @@ export class QVEngine {   // plain Durable Object class (fetch + alarm), SQLite 
     const off = isSync && url.searchParams.get("off") === "1";                                           // «off» from the phone is always taken
     if (was && !(isSync && (off || (this.hb.fin || 0) < FINAL_SYNCS))) { out = { ok: false, error: "budget_local", until: this.budget().until, budget: this.budget(), v: ENGINE_VERSION, why: LOCAL_WHY }; st = 429; }
     else if (isSync) { let b = {}; try { b = await request.json(); } catch (e) {} if (was && !off) this.hb.fin = (this.hb.fin || 0) + 1; if (off) b.enabled = false; out = await this.sync(b, t0); }
+    else if (request.method === "POST" && url.pathname.endsWith("/pc")) { let b = null; try { b = await request.json(); } catch (e) {} out = await this.pcFeed(b, t0); }   // 1.15
     else if (url.pathname.endsWith("/state")) out = this.state(t0);
     else if (request.method === "POST" && url.pathname.endsWith("/viz")) { let b = null; try { b = await request.json(); } catch (e) {} out = this.vizPut(b, t0); }
     else if (url.pathname.endsWith("/vizstate")) out = this.vizGet(t0);

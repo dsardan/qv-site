@@ -75,7 +75,7 @@ const js = await res.json(); T("sync with token → stored, CORS", res.status ==
   seatsReset(); const bad = { async get() { throw new Error("kv down"); }, async put() { throw new Error("kv down"); } }; U = counted(QVUsers); E = counted(QVEngine);
   T("KV unreachable → the old registry path serves the request (nobody is locked out)", (await call({ QV_ENGINE: E.ns, QV_USERS: U.ns, INVITES: bad, ADMIN_KEY: ADMIN }, A)).status === 200);
   seatsReset(); }
-res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.14");
+res = await handleEngine(new Request("https://engine.x/engine/health"), {}, new URL("https://engine.x/engine/health")); T("health", (await res.json()).v === "1.15");
 // 7) 1.1 drive: the server enters toward the goal while the phone is away, in the day's direction, rotates only in profit
 const ctx7 = ctxOf(), E7 = new QVEngine(ctx7, {}); const t7 = 1796200000000;
 const plan = { goal: 400, min: 30, slot: 1000, maxStk: 2, maxCr: 1, dayLoss: 200, cand: [
@@ -639,4 +639,25 @@ T("viz: oversize snapshot refused", E9.vizPut({ big: "x".repeat(950000) }, t9).w
     T("1.14: …the 5-minute pause survives the object leaving memory (a new instance with " + st2 + " stalled positions, " + Math.round((t2 - E.load(now).rm) / 1000) + " s after the last ask, asks nothing): " + f2.n, st2 === 2 && f2.n === 0);
     const f3 = mkF(null, { down: 1 }); await E2.drive(E.load(now).rm + 301000, f3); T("1.14: …and after the 5 minutes it asks again: " + f3.n, f3.n >= 1); }
 }
+// 1.15 (owner 12.12 «Используй мой компьютер как сервер»): the owner's PC feeds prices; the same check runs; while it feeds, no stream and no own tick
+{ const ctxP = ctxOf(), EP = new QVEngine(ctxP, {}); const tp = Date.now();
+  await EP.sync({ positions: [{ id: "strict|BTC-USD|1", book: "strict", tk: "BTC-USD", side: 1, qty: 1, entry: 100000, stop: 98000 }, { id: "strict|AAPL|1", book: "strict", tk: "AAPL", side: 1, qty: 2, entry: 200, stop: 196 }] }, tp);
+  let R = await EP.pcFeed({ px: { "BTC-USD": { px: 99000, t: tp } } }, tp + 1000);
+  T("1.15: a PC price runs the engine's check — priced 1, nothing hit, PC marked live", R.pc.priced === 1 && R.pc.n === 0 && R.positions.length === 2 && EP.pcOn(tp + 2000));
+  R = await EP.pcFeed({ px: { "BTC-USD": { px: 97900, age: 120000 } } }, tp + 2000);
+  T("1.15: a PC price 2 min old is ignored (no close on a stale price)", R.pc.priced === 0 && R.positions.length === 2);
+  R = await EP.pcFeed({ px: { "BTC-USD": { px: 97900, t: tp + 2500 }, AAPL: { px: 199, t: tp + 2500 } } }, tp + 3000);
+  T("1.15: the PC price crosses the stop → closed by the engine at its stop, reported to the phone", R.pc.n === 1 && R.closes.some(c => c.tk === "BTC-USD" && c.why === "stop" && c.px === 98000) && R.positions.length === 1);
+  T("1.15: state says when the PC last fed", EP.state(tp + 3000).pcAt === tp + 3000);
+  { const Ex = new QVEngine(ctxOf(), {}); await Ex.sync({ positions: [{ id: "strict|ETH-USD|1", book: "strict", tk: "ETH-USD", side: 1, qty: 1, entry: 3000, stop: 2900 }] }, tp); Ex.cached()[0].last = 3000;
+    const Rx = await Ex.pcFeed({ px: { "ETH-USD": { px: 1000, age: 0 } } }, tp + 1000); T("1.15: a PC price 20 % away from the last one seen is not acted on", Rx.pc.priced === 0 && Rx.positions.length === 1); }
+  // the alarm while the PC feeds: no stream, no tick of its own, the watchdog 30 s later
+  const realF = globalThis.fetch; let calls = 0; globalThis.fetch = async () => { calls++; return new Response("[]"); };
+  try { EP.pcAt = Date.now(); EP.ws = null; await EP.alarm(); const a = ctxP._alarm();
+    T("1.15: alarm while the PC feeds → no own price fetch, no stream, next wake ≥ 30 s", calls === 0 && !EP.ws && a >= Date.now() + 29000); 
+    await EP.sync({ positions: [{ id: "strict|AAPL|1", book: "strict", tk: "AAPL", side: 1, qty: 2, entry: 200, stop: 196 }, { id: "strict|MSFT|1", book: "strict", tk: "MSFT", side: 1, qty: 1, entry: 400, stop: 390 }] }, Date.now());
+    await EP.pcFeed({ px: { AAPL: { px: 201, age: 0 } } }, Date.now()); calls = 0; const asked = []; globalThis.fetch = async (u) => { calls++; asked.push(String(u)); return new Response("{}"); };
+    await EP.alarm(); T("1.15: …a ticker the PC did not price (MSFT) is priced by the engine itself, the PC-priced one (AAPL) is not", asked.some(u => u.includes("MSFT")) && !asked.some(u => u.includes("AAPL")));
+    calls = 0; EP.pcAt = Date.now() - 60000; EP.hb.pcAt = EP.pcAt; await EP.alarm(); T("1.15: the PC quiet for 60 s → the engine prices by itself again", calls >= 1); }
+  finally { globalThis.fetch = realF; } }
 console.log("engine tests " + ok + " ok " + bad + " fail"); process.exit(bad ? 1 : 0);
